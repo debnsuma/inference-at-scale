@@ -1,5 +1,7 @@
 """The house style in one place. Figures, charts, code and pages all read these tokens."""
 
+import json
+
 TOKENS = {
     "bg": "#FAFAF7",
     "surface": "#F1F0EA",
@@ -98,3 +100,17 @@ FIGURE_CSS = """
     f".f-edge.e{k} {{ stroke: var(--dim-{k}); }} .f-dim.d{k} {{ fill: var(--dim-{k}); }}\n"
     for k in DIMS
 )
+
+
+def page_head() -> str:
+    """Fonts, colour tokens, figure styles and coloured maths letters for every page."""
+    macros = {f"d{k}": f"\\textcolor{{{TOKENS[f'dim-{k}']}}}{{{k}}}" for k in "SDHdLVB"}
+    macros["dHkv"] = f"\\textcolor{{{TOKENS['dim-H']}}}{{H_{{kv}}}}"
+    fonts = ("https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800"
+             "&family=Inter:ital,wght@0,400;0,600;0,700;1,400;1,700"
+             "&family=JetBrains+Mono:wght@400;600&display=swap")
+    return ('<link rel="preconnect" href="https://fonts.googleapis.com">'
+            '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+            f'<link href="{fonts}" rel="stylesheet">\n'
+            f"<style>\n{css_variables()}{FIGURE_CSS}</style>\n"
+            f"<script>window.MathJax = {{tex: {{macros: {json.dumps(macros)}}}}};</script>\n")
