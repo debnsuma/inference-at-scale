@@ -76,6 +76,13 @@ FIGURE_CSS = """
 .f-op { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
 .f-box { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
 .f-box.soft { fill: var(--surface); }
+.f-tag { fill: var(--ink); }
+.f-taglbl { font-family: var(--font-mono); font-size: 12px; font-weight: 600; fill: var(--bg); }
+.f-box.dark { fill: var(--ink); }
+.f-lbl.inv { fill: var(--bg); }
+.f-chip { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-chip.hot { fill: var(--accent); }
+.f-chip.ghost { fill: none; stroke: var(--mute); stroke-dasharray: 4 3; }
 .f-badge { fill: var(--ink); }
 .f-badgelbl { font-family: var(--font-mono); font-size: 12px; font-weight: 600; fill: var(--bg); }
 .f-axis { stroke: var(--ink); stroke-width: 1.2; }

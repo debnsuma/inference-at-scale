@@ -88,6 +88,8 @@ def build_figures() -> dict[str, Fig]:
     cap = result(PRIMARY, "02-kv-cache", "05_serving_capacity")["rows"]
     return {
         "shape_demo": figures.shape_demo(),
+        "token_stream": figures.token_stream(first),
+        "pressures": figures.pressures(),
         "timeline": figures.timeline(first),
         "prefill_vs_decode": charts.line_chart(
             "Prefill time and decode step time as the prompt grows",

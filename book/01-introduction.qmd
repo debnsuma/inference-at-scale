@@ -4,6 +4,12 @@
 You type a question and words start to appear. Between those two moments a model runs once to read your prompt and then once more for every word it writes. Everything in this book follows from that.
 :::
 
+::: {#fig-stream}
+{{< include _generated/fig_token_stream.html >}}
+
+The whole idea in one picture. The prompt is read once. The answer is written one token at a time, and each new token is fed back in to predict the next.
+:::
+
 ## One request, start to finish
 
 A language model does not write an answer. It writes one token, a word or a piece of a word, and then it is asked again. The answer you read is that single step repeated.
@@ -84,17 +90,13 @@ One user and one GPU is the easy case. Serving many people adds four pressures, 
 - **Memory.** Every conversation in progress holds memory on the GPU, and that memory runs out before compute does.
 - **Cost.** A GPU costs the same per hour whether it serves one user or a hundred.
 
+::: {#fig-pressures}
+{{< include _generated/fig_pressures.html >}}
+
+Four pressures on one GPU. Improving one usually costs another.
+:::
+
 Serving more users at once raises throughput and lowers cost, but each user waits a little longer and holds memory the whole time. Inference at scale is the craft of trading these against each other with open eyes.
-
-## Where the book goes
-
-The chapters follow one request outward.
-
-1. **The KV cache** (@sec-kv): what makes a decode step cheap, and what it costs in memory.
-2. **Taming the cache:** fewer key and value heads, lower precision, and memory managed in pages.
-3. **Batching:** serving many requests in the same pass.
-4. **Scheduling:** deciding who runs next when requests arrive unevenly.
-5. **Scaling out:** splitting one model across GPUs, and many copies across machines.
 
 ## Run it yourself
 

@@ -25,7 +25,7 @@ So a shape written ([S]{.dS}, [D]{.dD}) is a table with one row per token and on
 ::: {#fig-shapes}
 {{< include _generated/fig_shape_demo.html >}}
 
-A tall tensor holds many tokens and a wide one holds many features. Each edge has the colour of the dimension it measures, with the letter beside it. A stack means there is one such tensor per attention head.
+A tall tensor holds many tokens and a wide one holds many features. Each edge has the colour of the dimension it measures, with the letter beside it. The dark tag is the name of the tensor and is never a dimension. A stack means there is one such tensor per attention head.
 :::
 
 ## Multiplication is written with a star

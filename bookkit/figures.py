@@ -15,8 +15,9 @@ def attention(cached: bool) -> Fig:
     f = Fig(620, 10, "Attention for one new token, with a KV cache" if cached
             else "Attention over all tokens at once")
 
-    y = 34
-    f.tensor(XK - 72, y, "D", hd, "new token x" if cached else "all tokens x", rows=n, wl_dx=-44)
+    y = 44
+    f.tensor(XK - 72, y, "D", hd, "x: the new token" if cached else "X: all tokens", rows=n,
+             wl_dx=-44)
     bus = y + hn + 34
     f.wire([(XK, y + hn), (XK, bus)], arrow=False)
     f.wire([(XQ, bus), (XV, bus)], arrow=False)
@@ -29,7 +30,8 @@ def attention(cached: bool) -> Fig:
             f.wire([(X, bus), (X, op_y - 17)])
             f.op(X, op_y, f"* {w_name}")
             f.wire([(X, op_y + 17), (X, t_y - 1)])
-            f.tensor(X - 48, t_y, "d", hd, t_name, rows=n, stack=True, name_pos="left", wl_dx=-30)
+            f.tensor(X - 48, t_y, "d", hd, t_name if cached else t_name.upper(), rows=n, stack=True,
+                     name_pos="left", wl_dx=-30)
         f.badge(XQ - 82, op_y, 1)
 
     src_bot = t_bot
@@ -52,9 +54,9 @@ def attention(cached: bool) -> Fig:
     with f.step(3):
         f.wire([(XQ, t_bot), (XQ, s_y), (130, s_y)])
         f.wire([(XK, src_bot), (XK, src_bot + drop), (240, src_bot + drop), (240, s_y - 17)])
-        f.op(205, s_y, "q * K\u1d40, softmax", 150)
+        f.op(205, s_y, ("q" if cached else "Q") + " * K\u1d40, softmax", 150)
         f.wire([(280, s_y), (312, s_y)])
-        f.tensor(312, s_y - hn / 2, "S", hd, "attention weights", rows=n, stack=True,
+        f.tensor(312, s_y - hn / 2, "S", hd, "weights" if cached else "A: weights", rows=n, stack=True,
                  causal=not cached, hl="right")
         f.badge(205, s_y + 36, 3)
 
@@ -62,11 +64,12 @@ def attention(cached: bool) -> Fig:
     j_y = o_y + hn + 52
     f_y = j_y + 17 + 34
     with f.step(4):
-        f.wire([(408 if cached else 426, s_y), (XV - 60, s_y)])
+        f.wire([(408 if cached else 436, s_y), (XV - 60, s_y)])
         f.wire([(XV, src_bot), (XV, s_y - 17)])
-        f.op(XV, s_y, "weights * V", 120)
+        f.op(XV, s_y, "weights * V" if cached else "A * V", 120)
         f.wire([(XV, s_y + 17), (XV, o_y - 1)])
-        f.tensor(XV - 48, o_y, "d", hd, "per head", rows=n, stack=True, name_pos="left", wl_dx=-30)
+        f.tensor(XV - 48, o_y, "d", hd, "o" if cached else "O", rows=n, stack=True, name_pos="left",
+                 wl_dx=-30)
         f.wire([(XV, o_y + hn), (XV, j_y - 17)])
         f.op(XV, j_y, "join heads, * W_O", 170)
         f.wire([(XV, j_y + 17), (XV, f_y - 1)])
@@ -152,14 +155,14 @@ def timeline(result: dict) -> Fig:
 
 def cache_growth(bytes_per_token: int) -> Fig:
     """The K tensor of one head after 5, 6 and 7 tokens: one more row each step."""
-    f = Fig(640, 190, "The cache grows by one row per token")
+    f = Fig(640, 200, "The cache grows by one row per token")
     for i, rows in enumerate((5, 6, 7)):
         x = 70 + i * 200
-        f.tensor(x, 40, "d", "S", f"after {rows} tokens", rows=rows, cached=rows - 1)
+        f.tensor(x, 50, "d", "S", f"K after {rows} tokens", rows=rows, cached=rows - 1)
         if i < 2:
-            f.wire([(x + 112, 70), (x + 164, 70)])
-            f.text(x + 138, 62, "+1 token", "f-lbl small", "middle")
-    f.text(70, 174, f"Every row is paid for in every head of every layer: "
+            f.wire([(x + 112, 80), (x + 164, 80)])
+            f.text(x + 138, 72, "+1 token", "f-lbl small", "middle")
+    f.text(70, 184, f"Every row is paid for in every head of every layer: "
            f"{bytes_per_token / 1024:.0f} KB per token for this model", "f-lbl small mute")
     return f
 
@@ -189,10 +192,67 @@ def formula(mem: dict) -> Fig:
 
 def shape_demo() -> Fig:
     """How the book draws tensors: to scale, with coloured edges and one stack per head."""
-    f = Fig(700, 190, "How tensors are drawn in this book")
-    f.tensor(60, 50, "D", "S", "one row per token")
-    f.tensor(300, 86, "D", "1", "a single token")
-    f.tensor(520, 60, "d", "S", "one copy per head", stack=True)
-    f.text(60, 176, "Tall means many tokens. Wide means many features. "
+    f = Fig(700, 210, "How tensors are drawn in this book")
+    f.tensor(60, 60, "D", "S", "X")
+    f.tensor(300, 96, "D", "1", "x")
+    f.tensor(520, 70, "d", "S", "K", stack=True)
+    f.text(60, 34, "one row per token", "f-lbl small mute")
+    f.text(300, 34, "a single token", "f-lbl small mute")
+    f.text(520, 34, "one copy per head", "f-lbl small mute")
+    f.text(60, 196, "Tall means many tokens. Wide means many features. "
            "The colour of an edge is the colour of its letter.", "f-lbl small mute")
+    return f
+
+
+def token_stream(first: dict) -> Fig:
+    """The whole idea in one picture: a prompt is read once, an answer is written token by token."""
+    words = first["answer"].split()[:5]
+    q = first.get("question", "Why is the sky blue?")
+    f = Fig(720, 250, "A prompt is read once and the answer is written one token at a time")
+    f.rect(20, 70, 180, 80, "f-box")
+    f.tag(20, 48, "prompt")
+    half = len(q) // 2
+    cut = q.find(" ", half)
+    for i, part in enumerate((q[:cut], q[cut + 1:]) if cut > 0 else (q,)):
+        f.text(110, 106 + i * 20, part, "f-lbl", "middle")
+    f.wire([(200, 110), (288, 110)])
+    f.text(244, 100, "read once", "f-lbl small mute", "middle")
+    f.rect(290, 60, 110, 100, "f-box dark")
+    f.text(345, 116, "model", "f-lbl head inv", "middle")
+    f.wire([(400, 110), (452, 110)])
+    f.tag(456, 48, "answer, one token at a time")
+    x, y = 456, 78
+    for i, word in enumerate(words):
+        w = 9 * len(word) + 18
+        if x + w > 706:
+            x, y = 456, y + 40
+        hot = i == len(words) - 1
+        f.rect(x, y, w, 30, "f-chip hot" if hot else "f-chip")
+        f.text(x + w / 2, y + 20, word, "f-lbl", "middle")
+        if hot:
+            hx, hy = x + w / 2, y + 30
+        x += w + 6
+    for _ in range(2):
+        f.rect(x, y, 44, 30, "f-chip ghost")
+        x += 50
+    f.wire([(hx, hy), (hx, 206), (345, 206), (345, 161)])
+    f.text((hx + 345) / 2, 226, "the newest token goes back in, to predict the next one",
+           "f-lbl small mute", "middle")
+    return f
+
+
+def pressures() -> Fig:
+    """Four things pull on one GPU once many people share it."""
+    f = Fig(720, 250, "The four pressures of serving at scale")
+    cards = [(20, 20, "Latency", "how long each user waits"),
+             (470, 20, "Throughput", "tokens per second, all users"),
+             (20, 170, "Memory", "held by every open conversation"),
+             (470, 170, "Cost", "the same per hour, busy or idle")]
+    for x, y, _, _ in cards:
+        cx = x + 230 if x < 300 else x
+        f.wire([(360, 125), (cx, y + 30)], arrow=False)
+    f.rect(290, 92, 140, 66, "f-box dark")
+    f.text(360, 131, "one GPU", "f-lbl head inv", "middle")
+    for x, y, title, sub in cards:
+        f.box(x, y, 230, 60, title, sub, big=True)
     return f

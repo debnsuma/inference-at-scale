@@ -70,13 +70,21 @@ class Fig:
         elif h > ROW:
             self.text(x + w + (20 if stack else 9), y + h / 2 + 5, hdim, f"f-dim d{hdim}")
         if name:
+            # The name is a dark tag, so it can never be read as one of the coloured dimensions.
             if name_pos == "top":
-                self.text(x + w / 2, y - (16 if stack else 8), name, "f-lbl", "middle")
+                self.tag(x + w / 2, y - (28 if stack else 24), name, "middle")
             elif name_pos == "left":
-                self.text(x - (24 if h > ROW else 10), y + h / 2 + 4.5, name, "f-lbl", "end")
+                self.tag(x - 8, y if h > ROW else y + h / 2 - 9, name, "end")
             else:
-                self.text(x + w + (18 if stack else 10), y + h / 2 + 4.5, name, "f-lbl")
+                self.tag(x + w + (18 if stack else 8), y + h / 2 - 9, name, "start")
         return x, y, w, h
+
+    def tag(self, x, y, label, anchor="start"):
+        """A name tag with its top edge at y, anchored at x."""
+        w = 7.6 * len(label) + 14
+        left = x - w if anchor == "end" else x - w / 2 if anchor == "middle" else x
+        self.rect(left, y, w, 18, "f-tag")
+        self.text(left + w / 2, y + 13, label, "f-taglbl", "middle")
 
     def op(self, cx, cy, label, w=110, h=34):
         self.rect(cx - w / 2, cy - h / 2, w, h, "f-op")

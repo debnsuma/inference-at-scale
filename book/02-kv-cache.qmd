@@ -39,7 +39,7 @@ Attention is the only place in a transformer where tokens exchange information. 
 ::: {#fig-attention-full}
 {{< include _generated/fig_attention_full.html >}}
 
-Attention over a whole sequence at once, as it runs during training or without a cache. Every tensor has one row per token.
+Attention over a whole sequence at once, as it runs during training or without a cache. Every tensor has one row per token. Dark tags are names, coloured letters are dimensions.
 :::
 
 Follow @fig-attention-full from the top. The input $X$ has one row per token, shape ([S]{.dS}, [D]{.dD}). Three weight matrices turn it into queries, keys and values:
@@ -204,9 +204,9 @@ Conversations that fit in memory at once on the {{< var spark.name >}}, by how l
 | 16,384 | {{< var spark.cap.mb16384 >}} MB | {{< var spark.cap.u16384 >}} | {{< var a100.cap.u16384 >}} |
 | 32,768 | {{< var spark.cap.mb32768 >}} MB | {{< var spark.cap.u32768 >}} | {{< var a100.cap.u32768 >}} |
 
-Four times the context means a quarter of the users. The weights hardly matter in this sum. This is a limit on memory only: whether the GPU can also compute fast enough for that many users is a separate question, taken up with batching.
+Four times the context means a quarter of the users. The weights hardly matter in this sum. This is a limit on memory only. Whether the GPU can also compute fast enough for that many users is a separate question.
 
-So the cache that makes one request fast is the thing that limits how many requests fit. Most of what follows in this book is a way of easing that limit: storing fewer keys and values, storing them in fewer bits, or handing out their memory more carefully.
+So the cache that makes one request fast is the thing that limits how many requests fit. Easing that limit means storing fewer keys and values, storing them in fewer bits, or handing out their memory more carefully.
 
 ## Run it yourself
 

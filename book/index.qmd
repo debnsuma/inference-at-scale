@@ -4,6 +4,10 @@
 A language model is trained once and then asked for answers millions of times. This book is about that second part: what happens when a model answers, why it costs what it costs, and how to serve many people at once.
 :::
 
+::: wip
+This book is a work in progress. Chapters are added and revised as they are written.
+:::
+
 ## What makes this book different
 
 Most explanations of inference stop at the idea. This one connects every idea to three things you can check for yourself.

@@ -48,6 +48,7 @@ print(f"time per output token: {tpot:7.1f} ms   ({1000 / tpot:.0f} tokens per se
 print(f"whole answer:          {sum(times):7.1f} ms   for {len(pieces)} tokens")
 
 save_result("01-introduction", "01_first_generation", {
-    "model": DEFAULT_MODEL, "prompt_tokens": ids.shape[1], "output_tokens": len(pieces),
+    "model": DEFAULT_MODEL, "question": QUESTION,
+    "prompt_tokens": ids.shape[1], "output_tokens": len(pieces),
     "ttft_ms": ttft, "tpot_ms": tpot, "token_ms": times, "answer": "".join(pieces),
 })

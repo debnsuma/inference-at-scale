@@ -30,6 +30,10 @@ ch2:
 run: check ch1 ch2
 
 .PHONY: book
+# The book tools need two small packages and no GPU, so they run without the project install.
+KIT := uv run --no-project --with pygments --with pyyaml python -m
+
 book:
-	uv run python -m bookkit.build
+	$(KIT) bookkit.build
 	cd book && quarto render
+	$(KIT) bookkit.site book/_book

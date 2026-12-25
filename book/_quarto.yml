@@ -21,10 +21,7 @@ format:
     css: assets/theme.css
     include-in-header: _generated/head.html
     include-after-body: assets/after.html
-    toc: true
-    toc-depth: 2
-    toc-expand: true
-    toc-title: "On this page"
+    toc: false
     number-sections: true
     number-depth: 2
     code-copy: true
@@ -32,7 +29,7 @@ format:
     html-math-method: mathjax
     smooth-scroll: true
     grid:
-      sidebar-width: 260px
-      body-width: 820px
-      margin-width: 220px
+      sidebar-width: 290px
+      body-width: 840px
+      margin-width: 200px
       gutter-width: 2rem

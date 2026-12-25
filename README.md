@@ -13,8 +13,6 @@ many machines. Each chapter answers one question, and each script prints one res
 | 1. Inference at scale: an introduction | What happens between a prompt and its answer, and what do users feel? | [code/01-introduction](code/01-introduction) |
 | 2. The KV cache | Why is generation not hopelessly slow, and what does the fix cost? | [code/02-kv-cache](code/02-kv-cache) |
 
-More chapters follow.
-
 ## The book
 
 The book lives in `book/` and is built from the code and the measured results, so the two cannot
@@ -92,8 +90,7 @@ The measured results for each are in [results/](results).
 | OS | Ubuntu 24.04 | Ubuntu 24.04 |
 | Python, PyTorch | 3.12, 2.16 (CUDA 13) | 3.12, 2.16 (CUDA 13) |
 
-The same `uv.lock` installs on both. Later chapters that need several GPUs will say so, and
-will not run on the single-GPU Spark.
+The same `uv.lock` installs on both.
 
 ## The model
 
