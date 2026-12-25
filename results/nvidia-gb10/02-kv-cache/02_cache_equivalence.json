@@ -1,0 +1,17 @@
+{
+  "env": {
+    "gpu": "NVIDIA GB10",
+    "gpu_count": 1,
+    "memory_gb": 121.7,
+    "arch": "aarch64",
+    "torch": "2.16.0+cu132",
+    "transformers": "5.27.1",
+    "python": "3.12.3"
+  },
+  "same_tokens": true,
+  "max_logit_gap": 5.960464477539062e-07,
+  "positions_naive": 1512,
+  "positions_cached": 56,
+  "cache_bytes_measured": 8192,
+  "cache_bytes_formula": 8192
+}

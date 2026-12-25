@@ -1,0 +1,56 @@
+{
+  "env": {
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "gpu_count": 8,
+    "memory_gb": 79.2,
+    "arch": "x86_64",
+    "torch": "2.16.0+cu132",
+    "transformers": "5.27.1",
+    "python": "3.12.3"
+  },
+  "prompt_len": 4,
+  "steps": [
+    {
+      "step": 1,
+      "positions_fed": 4,
+      "rows_used": 1
+    },
+    {
+      "step": 2,
+      "positions_fed": 5,
+      "rows_used": 1
+    },
+    {
+      "step": 3,
+      "positions_fed": 6,
+      "rows_used": 1
+    },
+    {
+      "step": 4,
+      "positions_fed": 7,
+      "rows_used": 1
+    },
+    {
+      "step": 5,
+      "positions_fed": 8,
+      "rows_used": 1
+    },
+    {
+      "step": 6,
+      "positions_fed": 9,
+      "rows_used": 1
+    },
+    {
+      "step": 7,
+      "positions_fed": 10,
+      "rows_used": 1
+    },
+    {
+      "step": 8,
+      "positions_fed": 11,
+      "rows_used": 1
+    }
+  ],
+  "total": 60,
+  "needed": 11
+}
