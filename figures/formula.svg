@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 724 168" role="img" aria-label="The KV cache memory formula"><style>:root {
+  --bg: #FAFAF7;
+  --surface: #F1F0EA;
+  --ink: #111111;
+  --mute: #5E5E5A;
+  --accent: #E08A00;
+  --accent-soft: #FFE7B8;
+  --cached: #FFD37A;
+  --waste: #E4E2D8;
+  --grid: #D8D6CC;
+  --white: #FFFFFF;
+  --dim-S: #D6336C;
+  --dim-D: #1971C2;
+  --dim-H: #7048E8;
+  --dim-d: #0C8599;
+  --dim-L: #8D5524;
+  --dim-V: #2F9E44;
+  --dim-B: #495057;
+  --dim-1: #9A9A94;
+  --syn-kw: #B4307A;
+  --syn-fn: #1971C2;
+  --syn-str: #2F7D32;
+  --syn-num: #B35C00;
+  --syn-com: #7A7A72;
+  --syn-self: #7048E8;
+  --font-display: "Bricolage Grotesque", "Inter", system-ui, sans-serif;
+  --font-body: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+
+.f-wire { fill: none; stroke: var(--ink); stroke-width: 1.4; }
+.f-head { fill: var(--ink); }
+.f-panel { fill: var(--surface); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 6 4; }
+.f-cell { fill: var(--white); stroke: var(--grid); stroke-width: 0.8; }
+.f-cell.cached { fill: var(--cached); }
+.f-cell.waste { fill: var(--waste); }
+.f-cell.hot { fill: var(--accent); }
+.f-cell.mask { fill: var(--surface); }
+.f-gridline { stroke: var(--grid); stroke-width: 0.6; }
+.f-edge { stroke-width: 2.6; stroke-linecap: square; }
+.f-shadow { fill: var(--white); stroke: var(--ink); stroke-width: 0.8; }
+.f-lbl { font-family: var(--font-display); font-size: 14px; fill: var(--ink); }
+.f-lbl.small { font-size: 13px; }
+.f-lbl.head { font-size: 17px; font-weight: 600; }
+.f-lbl.mute { fill: var(--mute); }
+.f-lbl.big { font-size: 22px; font-weight: 700; }
+.f-mono { font-family: var(--font-mono); font-size: 13px; fill: var(--ink); }
+.f-dim { font-family: var(--font-body); font-style: italic; font-weight: 700; font-size: 15px; }
+.f-op { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-box { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-box.soft { fill: var(--surface); }
+.f-badge { fill: var(--ink); }
+.f-badgelbl { font-family: var(--font-mono); font-size: 12px; font-weight: 600; fill: var(--bg); }
+.f-axis { stroke: var(--ink); stroke-width: 1.2; }
+.f-rule { stroke: var(--grid); stroke-width: 1; stroke-dasharray: 3 4; }
+.f-tick { font-family: var(--font-mono); font-size: 11.5px; fill: var(--mute); }
+.f-tick.strong { fill: var(--ink); font-weight: 600; }
+.f-series { fill: none; stroke-width: 2.6; }
+.f-series.a { stroke: var(--ink); } .f-series.b { stroke: var(--accent); }
+.f-dot.a { fill: var(--ink); } .f-dot.b { fill: var(--accent); }
+.f-bar { fill: var(--accent); stroke: var(--ink); stroke-width: 1.4; }
+.f-bar.ink { fill: var(--ink); }
+.f-edge.eS { stroke: var(--dim-S); } .f-dim.dS { fill: var(--dim-S); }
+.f-edge.eD { stroke: var(--dim-D); } .f-dim.dD { fill: var(--dim-D); }
+.f-edge.eH { stroke: var(--dim-H); } .f-dim.dH { fill: var(--dim-H); }
+.f-edge.ed { stroke: var(--dim-d); } .f-dim.dd { fill: var(--dim-d); }
+.f-edge.eL { stroke: var(--dim-L); } .f-dim.dL { fill: var(--dim-L); }
+.f-edge.eV { stroke: var(--dim-V); } .f-dim.dV { fill: var(--dim-V); }
+.f-edge.eB { stroke: var(--dim-B); } .f-dim.dB { fill: var(--dim-B); }
+.f-edge.e1 { stroke: var(--dim-1); } .f-dim.d1 { fill: var(--dim-1); }
+</style><rect width="724" height="168" fill="var(--bg)"/><defs><marker id="f-ah" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 Z" class="f-head"/></marker></defs><rect x="14" y="34" width="96" height="62" rx="0" class="f-box"/><text x="62" y="73" class="f-lbl big" text-anchor="middle">2</text><text x="62" y="114" class="f-lbl small" text-anchor="middle">K and V</text><text x="122" y="72" class="f-lbl big" text-anchor="middle">*</text><rect x="134" y="34" width="96" height="62" rx="0" class="f-box"/><line x1="134" y1="34" x2="230" y2="34" class="f-edge eL"/><line x1="134" y1="96" x2="230" y2="96" class="f-edge eL"/><text x="182" y="24" class="f-dim dL" text-anchor="middle">L</text><text x="182" y="73" class="f-lbl big" text-anchor="middle">28</text><text x="182" y="114" class="f-lbl small" text-anchor="middle">layers</text><text x="242" y="72" class="f-lbl big" text-anchor="middle">*</text><rect x="254" y="34" width="96" height="62" rx="0" class="f-box"/><line x1="254" y1="34" x2="350" y2="34" class="f-edge eH"/><line x1="254" y1="96" x2="350" y2="96" class="f-edge eH"/><text x="302" y="24" class="f-dim dH" text-anchor="middle">H_kv</text><text x="302" y="73" class="f-lbl big" text-anchor="middle">8</text><text x="302" y="114" class="f-lbl small" text-anchor="middle">KV heads</text><text x="362" y="72" class="f-lbl big" text-anchor="middle">*</text><rect x="374" y="34" width="96" height="62" rx="0" class="f-box"/><line x1="374" y1="34" x2="470" y2="34" class="f-edge ed"/><line x1="374" y1="96" x2="470" y2="96" class="f-edge ed"/><text x="422" y="24" class="f-dim dd" text-anchor="middle">d</text><text x="422" y="73" class="f-lbl big" text-anchor="middle">128</text><text x="422" y="114" class="f-lbl small" text-anchor="middle">values per head</text><text x="482" y="72" class="f-lbl big" text-anchor="middle">*</text><rect x="494" y="34" width="96" height="62" rx="0" class="f-box"/><line x1="494" y1="34" x2="590" y2="34" class="f-edge eS"/><line x1="494" y1="96" x2="590" y2="96" class="f-edge eS"/><text x="542" y="24" class="f-dim dS" text-anchor="middle">S</text><text x="542" y="73" class="f-lbl big" text-anchor="middle">S</text><text x="542" y="114" class="f-lbl small" text-anchor="middle">tokens so far</text><text x="602" y="72" class="f-lbl big" text-anchor="middle">*</text><rect x="614" y="34" width="96" height="62" rx="0" class="f-box"/><text x="662" y="73" class="f-lbl big" text-anchor="middle">2</text><text x="662" y="114" class="f-lbl small" text-anchor="middle">bytes per value</text><text x="14" y="152" class="f-lbl" text-anchor="start">= 112 KB for every token of every sequence</text></svg>

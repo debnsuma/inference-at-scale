@@ -1,0 +1,111 @@
+# Inference at scale: an introduction {#sec-intro}
+
+::: lede
+You type a question and words start to appear. Between those two moments a model runs once to read your prompt and then once more for every word it writes. Everything in this book follows from that.
+:::
+
+## One request, start to finish
+
+A language model does not write an answer. It writes one token, a word or a piece of a word, and then it is asked again. The answer you read is that single step repeated.
+
+@fig-journey shows the whole journey beside the code that performs it.
+
+::: {#fig-journey .column-page-right}
+{{< include _generated/panel_journey.html >}}
+
+One request from prompt to answer, and the loop that carries it out.
+:::
+
+1. **Tokenize.** The prompt is cut into tokens and each becomes a number. The prompt here is {{< var spark.ch1.prompt_tokens >}} tokens long.
+2. **Prefill.** All of those tokens go through the model in a single pass. The model produces one row of scores per token, and only the last row is needed: it says which token should come next.
+3. **Pick the next token.** The simplest rule is to take the most likely one.
+4. **Show it.** The token is turned back into text and sent to the user straight away. This is why answers stream.
+5. **Decode.** The new token goes back into the model, which predicts the one after it. Steps 3 to 5 repeat until the model produces a stop token.
+
+Two words from that list are used on every page that follows. **Prefill** is the single pass over the prompt. **Decode** is the loop that writes the answer, one token per pass.
+
+## What the user feels
+
+Someone waiting for an answer notices two things: how long before anything appears, and how fast the text flows after that. Each has a name.
+
+- **Time to first token (TTFT)** is the wait before the first token. It is mostly prefill.
+- **Time per output token (TPOT)** is the gap between tokens after that. It is one decode step.
+
+@fig-timeline is a real answer of {{< var spark.ch1.output_tokens >}} tokens, measured token by token.
+
+::: {#fig-timeline}
+{{< include _generated/fig_timeline.html >}}
+
+Every pass of one answer, laid end to end. The dark block produces the first token. Each lighter block produces one more, and the last one produces the stop token. Measured on the {{< var spark.name >}}.
+:::
+
+The first token took {{< var spark.ch1.ttft >}} ms and each later one about {{< var spark.ch1.tpot >}} ms, which is {{< var spark.ch1.tps >}} tokens per second. The whole answer took {{< var spark.ch1.total >}} ms. The total follows a simple rule:
+
+$$\text{time for an answer} = \text{TTFT} + (\text{output tokens} - 1) * \text{TPOT}$$
+
+A short prompt with a long answer is dominated by the second term. A long document with a one-line answer is dominated by the first.
+
+::: {.callout-note title="Timing a GPU correctly"}
+A call to the GPU returns before the work is done. To time it, wait for the GPU to finish before reading the clock, on both sides of the block. Every measurement in this book goes through this helper.
+
+{{< include _generated/code_timer.html >}}
+:::
+
+## Two workloads in one request
+
+Prefill and decode use the same model and the same GPU, but they behave like two different jobs. To see it, grow the prompt and time both.
+
+::: {#fig-prefill-decode}
+{{< include _generated/fig_prefill_vs_decode.html >}}
+
+Prefill time grows with the prompt. The time of one decode step barely moves. Measured on the {{< var spark.name >}}.
+:::
+
+| Prompt tokens | Prefill | Prefill speed | One decode step | Decode speed |
+|---:|---:|---:|---:|---:|
+| 128 | {{< var spark.pf.p128.ms >}} ms | {{< var spark.pf.p128.rate >}} tokens/s | {{< var spark.pf.p128.decode_ms >}} ms | {{< var spark.pf.p128.decode_rate >}} tokens/s |
+| 512 | {{< var spark.pf.p512.ms >}} ms | {{< var spark.pf.p512.rate >}} tokens/s | {{< var spark.pf.p512.decode_ms >}} ms | {{< var spark.pf.p512.decode_rate >}} tokens/s |
+| 2,048 | {{< var spark.pf.p2048.ms >}} ms | {{< var spark.pf.p2048.rate >}} tokens/s | {{< var spark.pf.p2048.decode_ms >}} ms | {{< var spark.pf.p2048.decode_rate >}} tokens/s |
+| 8,192 | {{< var spark.pf.p8192.ms >}} ms | {{< var spark.pf.p8192.rate >}} tokens/s | {{< var spark.pf.p8192.decode_ms >}} ms | {{< var spark.pf.p8192.decode_rate >}} tokens/s |
+
+The model reads thousands of tokens per second and writes a few dozen. The reason is in how the work can be arranged.
+
+- **Prefill is parallel.** Every prompt token is known in advance, so the GPU works on all of them at once. A GPU is built for exactly this.
+- **Decode is sequential.** Token 10 cannot be computed before token 9 exists. Each pass handles a single token, and most of the GPU sits idle while it does.
+
+Notice also what did not happen: a decode step with 8,192 tokens of context costs about the same as one with 128. That is not obvious, and it is not free. It is the work of the KV cache, the subject of @sec-kv.
+
+## What changes at scale
+
+One user and one GPU is the easy case. Serving many people adds four pressures, and they pull against each other.
+
+- **Latency.** Each user wants a low TTFT and a low TPOT.
+- **Throughput.** The operator wants as many tokens per second from each GPU as possible, summed over all users.
+- **Memory.** Every conversation in progress holds memory on the GPU, and that memory runs out before compute does.
+- **Cost.** A GPU costs the same per hour whether it serves one user or a hundred.
+
+Serving more users at once raises throughput and lowers cost, but each user waits a little longer and holds memory the whole time. Inference at scale is the craft of trading these against each other with open eyes.
+
+## Where the book goes
+
+The chapters follow one request outward.
+
+1. **The KV cache** (@sec-kv): what makes a decode step cheap, and what it costs in memory.
+2. **Taming the cache:** fewer key and value heads, lower precision, and memory managed in pages.
+3. **Batching:** serving many requests in the same pass.
+4. **Scheduling:** deciding who runs next when requests arrive unevenly.
+5. **Scaling out:** splitting one model across GPUs, and many copies across machines.
+
+## Run it yourself
+
+```bash
+uv run python code/01-introduction/01_first_generation.py
+uv run python code/01-introduction/02_prefill_vs_decode.py
+```
+
+## What to remember
+
+- An answer is one prediction repeated: read the prompt once, then write one token per pass.
+- Prefill reads the prompt in parallel. Decode writes sequentially. Same model, very different speeds.
+- TTFT is the wait for the first token. TPOT is the gap between the rest.
+- At scale, latency, throughput, memory and cost pull against each other.

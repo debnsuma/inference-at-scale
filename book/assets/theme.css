@@ -1,0 +1,92 @@
+/* Marigold: off-white paper, black ink, one marigold accent, hard offset shadows.
+   Colours and fonts come from bookkit/theme.py through the generated page head. */
+
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 17.5px; line-height: 1.65; }
+h1, h2, h3, h4, .title, .sidebar-title, .chapter-title { font-family: var(--font-display); color: var(--ink); letter-spacing: -0.01em; }
+h1.title { font-size: clamp(2.2rem, 5vw, 3.3rem); font-weight: 800; line-height: 1.05; text-wrap: balance; }
+h2 { font-size: 1.65rem; font-weight: 800; margin-top: 2.8rem; border-bottom: 0; padding-bottom: 0; }
+h3 { font-size: 1.2rem; font-weight: 600; margin-top: 2rem; }
+.subtitle, p.subtitle { font-family: var(--font-body); color: var(--mute); font-size: 1.2rem; }
+a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--accent); text-decoration-thickness: 2px; text-underline-offset: 3px; }
+a:hover { background: var(--accent-soft); color: var(--ink); }
+.header-section-number { color: var(--accent); font-family: var(--font-mono); font-size: 0.8em; font-weight: 600; margin-right: 0.4em; }
+strong { font-weight: 700; }
+
+/* The opening line of a chapter. */
+.lede { font-size: 1.28rem; line-height: 1.5; color: var(--mute); max-width: 36em; margin-bottom: 2rem; }
+
+/* Dimension letters keep one colour everywhere. */
+.dS, .dD, .dH, .dd, .dL, .dV, .dB, .d1 { font-style: italic; font-weight: 700; }
+.dS { color: var(--dim-S); } .dD { color: var(--dim-D); } .dH { color: var(--dim-H); } .dd { color: var(--dim-d); }
+.dL { color: var(--dim-L); } .dV { color: var(--dim-V); } .dB { color: var(--dim-B); } .d1 { color: var(--dim-1); }
+.dim-S { color: var(--dim-S); } .dim-D { color: var(--dim-D); } .dim-H { color: var(--dim-H); } .dim-d { color: var(--dim-d); }
+.dim-L { color: var(--dim-L); } .dim-V { color: var(--dim-V); } .dim-B { color: var(--dim-B); } .dim-1 { color: var(--dim-1); }
+.ias-listing [class^="dim-"] { font-weight: 600; font-style: normal; }
+
+/* Site chrome. */
+.sidebar, #quarto-sidebar { background: var(--bg); font-family: var(--font-body); }
+.sidebar-title a { font-weight: 800; font-size: 1.25rem; text-decoration: none; }
+.sidebar-item a, #TOC a, .sidebar nav[role="doc-toc"] ul > li > a { text-decoration: none; color: var(--ink); }
+.sidebar-item a.active, #TOC a.active, .sidebar nav[role="doc-toc"] ul > li > a.active { color: var(--ink) !important; font-weight: 700; border-left-color: var(--accent) !important; }
+#quarto-header, .navbar, .quarto-secondary-nav { background: var(--bg) !important; border-bottom: 2px solid var(--ink); }
+#toc-title { font-family: var(--font-mono); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--mute); }
+.nav-page a { text-decoration: none; font-family: var(--font-display); font-weight: 600; }
+.nav-footer { border-top: 2px solid var(--ink); font-family: var(--font-mono); font-size: 0.8rem; }
+
+/* Equations sit on a card with an accent bar. */
+.math.display, mjx-container[display="true"] { display: block; }
+p > span.math.display, div.math.display { background: var(--surface); border-left: 5px solid var(--accent); padding: 0.9rem 1.1rem; margin: 1.2rem 0; overflow-x: auto; }
+
+/* Cards: figures, code, tables, callouts. */
+.ias-card, .ias-figure { background: var(--white); border: 2px solid var(--ink); box-shadow: 5px 5px 0 var(--ink); }
+.ias-figure { padding: 14px; margin: 0.4rem 6px 0.9rem 0; }
+.ias-figure svg, .ias-fig svg { display: block; width: 100%; height: auto; }
+figure.quarto-float figcaption, .quarto-float-caption { font-size: 0.92rem; color: var(--mute); text-align: left; margin-top: 0.7rem; }
+figure.quarto-float figcaption .quarto-float-caption-label, .quarto-float-caption strong { color: var(--ink); }
+.quarto-figure { margin: 1.8rem 0 2.2rem; }
+
+.ias-panel { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 20px; align-items: start; margin: 0.4rem 6px 0 0; }
+.ias-panel.code-wide { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.25fr); }
+.ias-panel.even { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 1000px) { .ias-panel, .ias-panel.code-wide, .ias-panel.even { grid-template-columns: minmax(0, 1fr); } }
+.ias-fig { padding: 12px; }
+.ias-cap { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 7px 12px; background: var(--ink); color: var(--bg); font-family: var(--font-mono); font-size: 0.72rem; }
+.ias-scope { color: var(--cached); }
+.ias-listing { font-family: var(--font-mono); font-size: 0.78rem; line-height: 1.8; padding: 10px 0; overflow-x: auto; }
+.ias-line { display: flex; white-space: pre; padding-right: 14px; border-left: 4px solid transparent; min-width: max-content; }
+.ias-line[data-step]:not([data-step="0"]) { cursor: pointer; }
+.ias-ln { color: var(--mute); min-width: 3.2em; text-align: right; padding-right: 0.9em; user-select: none; }
+.ias-tag { display: inline-block; width: 1.5em; height: 1.5em; line-height: 1.5em; margin: 0.15em 0.8em 0 0; border-radius: 50%; background: var(--ink); color: var(--bg); text-align: center; font-size: 0.68rem; font-weight: 600; flex: none; }
+.ias-tag.none { background: transparent; }
+.ias-line.active { background: var(--accent-soft); border-left-color: var(--accent); }
+.ias-line.active .ias-tag { background: var(--accent); color: var(--ink); }
+.ias-line:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ias-panel.has-active .ias-line:not(.active) { opacity: 0.38; }
+.ias-hint { font-family: var(--font-mono); font-size: 0.75rem; color: var(--mute); margin: 0.9rem 0 0; }
+.t-kw { color: var(--syn-kw); font-weight: 600; } .t-fn { color: var(--syn-fn); } .t-str { color: var(--syn-str); }
+.t-num { color: var(--syn-num); } .t-com { color: var(--syn-com); font-style: italic; } .t-self { color: var(--syn-self); }
+.ias-code { margin: 0.4rem 6px 1.6rem 0; }
+.ias-panel .ias-code { margin: 0; }
+
+/* Figure blocks that link to code. */
+.ias-blk { cursor: pointer; outline: none; transition: opacity 0.15s; }
+.ias-panel.has-active .ias-blk:not(.active) { opacity: 0.25; }
+.ias-blk.active .f-op, .ias-blk.active .f-box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2.4; }
+.ias-blk.active .f-badge { fill: var(--accent); }
+.ias-blk.active .f-badgelbl { fill: var(--ink); }
+.ias-blk:focus-visible .f-op, .ias-blk:focus-visible .f-box { stroke: var(--accent); stroke-width: 3; }
+@media (prefers-reduced-motion: reduce) { .ias-blk { transition: none; } }
+
+/* Ordinary code blocks, tables and callouts. */
+code { font-family: var(--font-mono); font-size: 0.86em; }
+:not(pre) > code { color: var(--ink); }
+p code, li code, td code { background: var(--surface); color: var(--ink); padding: 0.1em 0.35em; border: 1px solid var(--grid); border-radius: 0; }
+div.sourceCode { background: var(--white); border: 2px solid var(--ink); box-shadow: 5px 5px 0 var(--ink); border-radius: 0; margin: 1.2rem 6px 1.8rem 0; }
+pre.sourceCode { padding: 0.9rem 1rem; font-size: 0.82rem; }
+table { font-size: 0.92rem; border: 2px solid var(--ink); background: var(--white); box-shadow: 5px 5px 0 var(--ink); margin: 1.2rem 6px 1.8rem 0 !important; width: calc(100% - 6px); }
+table thead th { background: var(--ink); color: var(--bg); font-family: var(--font-mono); font-size: 0.74rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; border: 0; }
+table td { border-top: 1px solid var(--grid); font-variant-numeric: tabular-nums; }
+.callout { border: 2px solid var(--ink) !important; border-left-width: 2px !important; border-radius: 0 !important; box-shadow: 5px 5px 0 var(--ink); background: var(--white); margin-right: 6px; }
+.callout .callout-header { background: var(--accent-soft) !important; font-family: var(--font-display); font-weight: 600; border-bottom: 2px solid var(--ink); }
+.callout .callout-icon-container { display: none; }
+.callout-body-container { font-size: 0.95rem; }

@@ -1,0 +1,42 @@
+# Welcome {.unnumbered}
+
+::: lede
+A language model is trained once and then asked for answers millions of times. This book is about that second part: what happens when a model answers, why it costs what it costs, and how to serve many people at once.
+:::
+
+## What makes this book different
+
+Most explanations of inference stop at the idea. This one connects every idea to three things you can check for yourself.
+
+- **A diagram.** Tensors are drawn to scale, and each dimension has one colour that it keeps in every figure, equation and line of code.
+- **The code.** Next to many diagrams sits the code that implements them. Select a block in the diagram and the lines that carry it out light up. Select a line and its block lights up.
+- **A measurement.** Every chart and every number in the text comes from running that code on a real GPU. Nothing is typed in by hand. When the code changes, the book is rebuilt from it.
+
+## How to read it
+
+Read a chapter with a terminal open. Each one ends with the commands that reproduce its numbers. The code lives in the same repository as the book, one folder per chapter.
+
+You need Python, a little PyTorch, and a rough idea of what a transformer is. The parts of the transformer that matter for inference are explained again where they are needed.
+
+## The machines behind the numbers
+
+All code is run on two machines before it is published. Charts show the first one unless a topic needs more than one GPU.
+
+| | {{< var spark.name >}} | {{< var a100.name >}} |
+|---|---|---|
+| GPU | {{< var spark.gpu >}} | 8 x {{< var a100.gpu >}} |
+| Memory | {{< var spark.memory_gb >}} GB, shared by CPU and GPU | 80 GB per GPU |
+| CPU architecture | ARM (aarch64) | x86_64 |
+| PyTorch | {{< var spark.torch >}} | {{< var a100.torch >}} |
+
+The examples use `{{< var model >}}`, a small open model built from the standard blocks this book explains.
+
+## Get the code
+
+```bash
+git clone https://github.com/debnsuma/inference-at-scale.git
+cd inference-at-scale
+make setup     # install the pinned packages into .venv
+make check     # print the GPU, memory and versions of this machine
+make run       # run every script of every chapter
+```

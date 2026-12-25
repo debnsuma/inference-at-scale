@@ -525,7 +525,9 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "pygments" },
     { name = "pytest" },
+    { name = "pyyaml" },
     { name = "ruff" },
 ]
 
@@ -540,7 +542,9 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "pygments", specifier = ">=2.18" },
     { name = "pytest", specifier = ">=8.3" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", specifier = ">=0.6" },
 ]
 

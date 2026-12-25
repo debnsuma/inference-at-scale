@@ -28,3 +28,8 @@ ch2:
 	uv run python $(CH2)/05_serving_capacity.py
 
 run: check ch1 ch2
+
+.PHONY: book
+book:
+	uv run python -m bookkit.build
+	cd book && quarto render

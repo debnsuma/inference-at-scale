@@ -1,0 +1,203 @@
+"""Turn the code and the measured results into everything the book includes.
+
+    uv run python -m bookkit.build
+
+Writes book/_generated/ (figures, panels, listings, page head), book/_variables.yml (every
+number the text quotes) and figures/*.svg. Fails if the book refers to code or results that
+are missing, so the pages cannot drift away from the scripts.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import yaml
+
+from bookkit import charts, figures
+from bookkit.listing import listing, panel
+from bookkit.svg import Fig
+from bookkit.theme import FIGURE_CSS, TOKENS, css_variables
+
+ROOT = Path(__file__).resolve().parent.parent
+BOOK, GEN, SVG = ROOT / "book", ROOT / "book" / "_generated", ROOT / "figures"
+MACHINES = {"spark": ("nvidia-gb10", "DGX Spark"), "a100": ("nvidia-a100-sxm4-80gb", "A100 server")}
+PRIMARY = "spark"  # the machine whose runs the charts show
+
+
+def result(machine: str, chapter: str, name: str) -> dict:
+    path = ROOT / "results" / MACHINES[machine][0] / chapter / f"{name}.json"
+    if not path.exists():
+        raise SystemExit(f"missing result {path.relative_to(ROOT)}: run `make run` on that machine")
+    return json.loads(path.read_text())
+
+
+def ms(v: float) -> str:
+    return f"{v:.0f}" if v >= 100 else f"{v:.1f}"
+
+
+def variables() -> dict:
+    v: dict = {"model": result(PRIMARY, "02-kv-cache", "04_cache_memory")["model"]}
+    for m, (_, pretty) in MACHINES.items():
+        first = result(m, "01-introduction", "01_first_generation")
+        pf = result(m, "01-introduction", "02_prefill_vs_decode")
+        kv = result(m, "02-kv-cache", "03_latency_benchmark")
+        cap = result(m, "02-kv-cache", "05_serving_capacity")
+        env = first["env"]
+        v[m] = {
+            "name": pretty, "gpu": env["gpu"], "memory_gb": f"{env['memory_gb']:.0f}",
+            "torch": env["torch"].split("+")[0], "transformers": env["transformers"],
+            "ch1": {"ttft": ms(first["ttft_ms"]), "tpot": ms(first["tpot_ms"]),
+                    "tps": f"{1000 / first['tpot_ms']:.0f}", "prompt_tokens": first["prompt_tokens"],
+                    "output_tokens": first["output_tokens"], "total": ms(sum(first["token_ms"]))},
+            "pf": {f"p{r['prompt_tokens']}": {
+                "ms": ms(r["prefill_ms"]), "decode_ms": ms(r["decode_ms"]),
+                "rate": f"{r['prompt_tokens'] / r['prefill_ms'] * 1000:,.0f}",
+                "decode_rate": f"{1000 / r['decode_ms']:.0f}"} for r in pf["rows"]},
+            "kv": {f"c{r['context']}": {"no": ms(r["no_cache_mean_ms"]), "cache": ms(r["cache_mean_ms"]),
+                                         "speedup": f"{r['speedup']:.1f}"} for r in kv["rows"]},
+            "cap": {"weights_gb": f"{cap['weights_bytes'] / 2**30:.1f}",
+                    "budget_gb": f"{(cap['total_bytes'] * (1 - cap['reserve']) - cap['weights_bytes']) / 2**30:.0f}",
+                    **{f"u{r['context']}": r["users"] for r in cap["rows"]},
+                    **{f"mb{r['context']}": f"{r['bytes_per_user'] / 2**20:,.0f}" for r in cap["rows"]}},
+        }
+    naive = result(PRIMARY, "02-kv-cache", "01_naive_loop")
+    eq = result(PRIMARY, "02-kv-cache", "02_cache_equivalence")
+    mem = result(PRIMARY, "02-kv-cache", "04_cache_memory")
+    v["tiny"] = {"prompt_len": naive["prompt_len"], "steps": len(naive["steps"]),
+                 "naive_total": naive["total"], "naive_needed": naive["needed"],
+                 "naive_ratio": f"{naive['total'] / naive['needed']:.1f}",
+                 "eq_naive": f"{eq['positions_naive']:,}", "eq_cached": eq["positions_cached"],
+                 "eq_ratio": f"{eq['positions_naive'] / eq['positions_cached']:.0f}",
+                 "eq_gap": f"{eq['max_logit_gap']:.0e}"}
+    v["mem"] = {"layers": mem["layers"], "kv_heads": mem["kv_heads"], "head_dim": mem["head_dim"],
+                "per_token_kb": f"{mem['bytes_per_token'] / 1024:.0f}",
+                **{f"s{r['tokens']}": f"{r['measured_bytes'] / 2**20:,.0f}" for r in mem["rows"]},
+                "models": {m["model"].lower().replace(" ", "_").replace(".", "_").replace("-", "_"): {
+                    "kb": f"{m['bytes_per_token'] / 1024:.0f}",
+                    "full_gb": f"{m['bytes_full_context'] / 2**30:.1f}",
+                    "context": f"{m['context']:,}"} for m in mem["models"]}}
+    return v
+
+
+def build_figures() -> dict[str, Fig]:
+    first = result(PRIMARY, "01-introduction", "01_first_generation")
+    pf = result(PRIMARY, "01-introduction", "02_prefill_vs_decode")["rows"]
+    kv = result(PRIMARY, "02-kv-cache", "03_latency_benchmark")["rows"]
+    mem = result(PRIMARY, "02-kv-cache", "04_cache_memory")
+    cap = result(PRIMARY, "02-kv-cache", "05_serving_capacity")["rows"]
+    return {
+        "shape_demo": figures.shape_demo(),
+        "timeline": figures.timeline(first),
+        "prefill_vs_decode": charts.line_chart(
+            "Prefill time and decode step time as the prompt grows",
+            [str(r["prompt_tokens"]) for r in pf],
+            [("prefill", [r["prefill_ms"] for r in pf], "a"),
+             ("one decode step", [r["decode_ms"] for r in pf], "b")],
+            "milliseconds", "tokens in the prompt"),
+        "naive_triangle": figures.naive_triangle(result(PRIMARY, "02-kv-cache", "01_naive_loop")),
+        "attention_full": figures.attention(cached=False),
+        "cache_growth": figures.cache_growth(mem["bytes_per_token"]),
+        "formula": figures.formula(mem),
+        "kv_latency": charts.line_chart(
+            "Time per generated token, with and without the KV cache",
+            [str(r["context"]) for r in kv],
+            [("no cache", [r["no_cache_mean_ms"] for r in kv], "a"),
+             ("with cache", [r["cache_mean_ms"] for r in kv], "b")],
+            "ms per generated token", "tokens already in the context"),
+        "model_bytes": charts.bar_chart(
+            "KV cache bytes per token for several models",
+            [m["model"] for m in mem["models"]],
+            [m["bytes_per_token"] / 1024 for m in mem["models"]],
+            "KB of cache per token", "model"),
+        "users": charts.bar_chart(
+            "Concurrent users that fit, by context length",
+            [f"{r['context']:,}" for r in cap], [r["users"] for r in cap],
+            "users that fit", "tokens of context per user"),
+    }
+
+
+FLOWS = {
+    "journey": figures.flow("One request from prompt to answer", [
+        ("Tokenize the prompt", "text becomes token ids"),
+        ("Prefill", "the whole prompt in one pass"),
+        ("Pick the next token", "the likeliest, from the last row"),
+        ("Show it to the user", "token id becomes text"),
+        ("Decode", "one new token in, the rest is reused")], loop=(3, 5)),
+    "naive_loop": figures.flow("Generation without a cache", [
+        ("Feed the whole sequence", "all S tokens, every step"),
+        ("Keep the last row", "the other S - 1 rows are dropped"),
+        ("Append the new token", "the sequence is one longer")], loop=(1, 3)),
+    "cached_loop": figures.flow("Generation with a KV cache", [
+        ("Prefill", "the prompt, once, keeping K and V"),
+        ("Pick the next token", "from the last row"),
+        ("Append it to the text", ""),
+        ("Decode", "only the new token, plus the cache")], loop=(2, 4)),
+}
+
+PANELS = {
+    "journey": ("journey", "code/01-introduction/01_first_generation.py",
+                ("text = tok.apply_chat_template", "out = model(next_id"),
+                {1: ["apply_chat_template", "add_generation_prompt", "ids = tok("],
+                 2: ["# Prefill", "model(ids, use_cache=True)"],
+                 3: ["argmax"], 4: ["tok.decode", "print(piece", "pieces.append"],
+                 5: ["# Decode", "model(next_id"]}, "code-wide"),
+    "naive_loop": ("naive_loop", "code/02-kv-cache/tiny_gpt.py", "generate_naive",
+                   {1: ["model(ids)"], 2: ["logits[:, -1]", "logits_per_step.append"],
+                    3: ["torch.cat"]}, "code-wide"),
+    "decode_step": ("attention_cached", "code/02-kv-cache/tiny_gpt.py", "Attention.forward",
+                    {1: ["self.W_q", "self.W_k", "self.W_v"],
+                     2: ["cache is not None", "torch.cat"],
+                     3: ["T, S =", "scores", "future", "# Position i"],
+                     4: ["out = weights", "B = x.shape", "out.transpose", "return self.W_o"]}, "even"),
+    "cached_loop": ("cached_loop", "code/02-kv-cache/tiny_gpt.py", "generate_cached",
+                    {1: ["# prefill"], 2: ["last = logits", "logits_per_step.append", "argmax"],
+                     3: ["torch.cat"], 4: ["model(nxt, cache)"]}, "code-wide"),
+}
+
+LISTINGS = {
+    "formula_bytes": ("code/02-kv-cache/tiny_gpt.py", "formula_bytes"),
+    "measure_cache": ("code/02-kv-cache/04_cache_memory.py", ("for S in [", "assert measured")),
+    "timer": ("ias/__init__.py", ("class timer:", "self.ms = ")),
+}
+
+
+def raw(html: str) -> str:
+    return "```{=html}\n" + html + "\n```\n"
+
+
+def head() -> str:
+    macros = {f"d{k}": f"\\textcolor{{{TOKENS[f'dim-{k}']}}}{{{k}}}" for k in "SDHdLVB"}
+    macros["dHkv"] = f"\\textcolor{{{TOKENS['dim-H']}}}{{H_{{kv}}}}"
+    fonts = ("https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800"
+             "&family=Inter:ital,wght@0,400;0,600;0,700;1,400;1,700&family=JetBrains+Mono:wght@400;600&display=swap")
+    return (f'<link rel="preconnect" href="https://fonts.googleapis.com">'
+            f'<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+            f'<link href="{fonts}" rel="stylesheet">\n'
+            f"<style>\n{css_variables()}{FIGURE_CSS}</style>\n"
+            f"<script>window.MathJax = {{tex: {{macros: {json.dumps(macros)}}}}};</script>\n")
+
+
+def main() -> None:
+    GEN.mkdir(parents=True, exist_ok=True)
+    SVG.mkdir(exist_ok=True)
+    for old in list(GEN.glob("*")) + list(SVG.glob("*.svg")):
+        old.unlink()
+
+    figs = build_figures() | FLOWS | {"attention_cached": figures.attention(cached=True)}
+    for name, fig in figs.items():
+        (SVG / f"{name}.svg").write_text(fig.standalone())
+        (GEN / f"fig_{name}.html").write_text(raw(f'<div class="ias-figure">{fig.inline()}</div>'))
+    for name, (fig, path, scope, steps, layout) in PANELS.items():
+        (GEN / f"panel_{name}.html").write_text(raw(panel(figs[fig].inline(), path, scope, steps, layout)))
+    for name, (path, scope) in LISTINGS.items():
+        (GEN / f"code_{name}.html").write_text(raw(listing(path, scope)))
+    (GEN / "head.html").write_text(head())
+    (BOOK / "_variables.yml").write_text(
+        "# Generated by bookkit.build from results/. Do not edit.\n"
+        + yaml.safe_dump(variables(), sort_keys=False))
+    print(f"built {len(figs)} figures, {len(PANELS)} code panels, {len(LISTINGS)} listings")
+
+
+if __name__ == "__main__":
+    main()

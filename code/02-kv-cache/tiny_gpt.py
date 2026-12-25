@@ -46,10 +46,10 @@ class Attention(nn.Module):
         Returns the output for those T positions and the K, V to keep.
         """
         q = self.split(self.W_q(x))  # (B, H, T, d)
-        k = self.split(self.W_k(x))  # (B, H, T, d)  keys of the new positions only
+        k = self.split(self.W_k(x))  # (B, H, T, d)
         v = self.split(self.W_v(x))  # (B, H, T, d)
 
-        if cache is not None:  # glue the new rows under the stored ones
+        if cache is not None:  # add the new rows under the stored ones
             k = torch.cat([cache[0], k], dim=2)  # (B, H, S, d)
             v = torch.cat([cache[1], v], dim=2)  # (B, H, S, d)
 
@@ -58,7 +58,8 @@ class Attention(nn.Module):
         # Position i may look at positions 0..i. The T queries are the last T positions.
         future = torch.ones(T, S, dtype=torch.bool, device=x.device).triu(S - T + 1)
         scores = scores.masked_fill(future, float("-inf"))
-        out = F.softmax(scores, dim=-1) @ v  # (B, H, T, d)
+        weights = F.softmax(scores, dim=-1)  # (B, H, T, S): how much each position matters
+        out = weights @ v  # (B, H, T, d): weighted sum of the values
 
         B = x.shape[0]
         out = out.transpose(1, 2).reshape(B, T, -1)  # (B, T, D)

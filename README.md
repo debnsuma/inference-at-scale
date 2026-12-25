@@ -13,7 +13,21 @@ many machines. Each chapter answers one question, and each script prints one res
 | 1. Inference at scale: an introduction | What happens between a prompt and its answer, and what do users feel? | [code/01-introduction](code/01-introduction) |
 | 2. The KV cache | Why is generation not hopelessly slow, and what does the fix cost? | [code/02-kv-cache](code/02-kv-cache) |
 
-More chapters follow. The book pages live in `book/` and are built with Quarto.
+More chapters follow.
+
+## The book
+
+The book lives in `book/` and is built from the code and the measured results, so the two cannot
+drift apart. Code listings are read from the scripts with their real line numbers, and every
+number and chart is read from `results/`. Where a diagram sits beside a listing, selecting a
+block highlights the lines that implement it.
+
+```bash
+make book      # needs Quarto; writes the site to book/_book/
+```
+
+Open `book/_book/index.html` in a browser to read it. The diagrams are also written to
+`figures/` as SVG files.
 
 ## Quick start
 
@@ -26,6 +40,7 @@ make setup     # uv sync: creates .venv and installs the pinned packages
 make check     # prints the GPU, memory and versions this machine has
 make test      # fast checks, no GPU and no download needed
 make run       # runs every script of every chapter
+make book      # rebuilds the book from the code and the results
 ```
 
 The first script that uses a real model downloads it once (about 4 GB). No account or token

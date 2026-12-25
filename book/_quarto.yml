@@ -1,0 +1,38 @@
+project:
+  type: book
+  output-dir: _book
+
+book:
+  title: "Inference at Scale"
+  subtitle: "How language models answer, from one token to many users, with code you can run"
+  author: "Suman Debnath"
+  repo-url: https://github.com/debnsuma/inference-at-scale
+  repo-actions: [source, issue]
+  page-navigation: true
+  chapters:
+    - index.qmd
+    - conventions.qmd
+    - 01-introduction.qmd
+    - 02-kv-cache.qmd
+
+format:
+  html:
+    theme: cosmo
+    css: assets/theme.css
+    include-in-header: _generated/head.html
+    include-after-body: assets/after.html
+    toc: true
+    toc-depth: 2
+    toc-expand: true
+    toc-title: "On this page"
+    number-sections: true
+    number-depth: 2
+    code-copy: true
+    highlight-style: github
+    html-math-method: mathjax
+    smooth-scroll: true
+    grid:
+      sidebar-width: 260px
+      body-width: 820px
+      margin-width: 220px
+      gutter-width: 2rem

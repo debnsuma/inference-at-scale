@@ -1,0 +1,28 @@
+<script>
+// Link every numbered block of a figure to the lines of code that implement it.
+document.querySelectorAll('.ias-panel').forEach(function (panel) {
+  var pinned = null;
+  var parts = panel.querySelectorAll('.ias-blk, .ias-line');
+  function show(step) {
+    var on = !!step && step !== '0';
+    panel.classList.toggle('has-active', on);
+    parts.forEach(function (el) { el.classList.toggle('active', on && el.dataset.step === step); });
+  }
+  parts.forEach(function (el) {
+    if (el.dataset.step === '0') return;
+    el.addEventListener('mouseenter', function () { if (!pinned) show(el.dataset.step); });
+    el.addEventListener('mouseleave', function () { if (!pinned) show(null); });
+    el.addEventListener('click', function () {
+      pinned = pinned === el.dataset.step ? null : el.dataset.step;
+      show(pinned);
+      if (pinned && el.classList.contains('ias-blk')) {
+        var line = panel.querySelector('.ias-line.active');
+        if (line) line.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    });
+    el.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el.click(); }
+    });
+  });
+});
+</script>
