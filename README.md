@@ -85,9 +85,3 @@ will not run on the single-GPU Spark.
 The examples use [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B): recent, openly licensed,
 small enough for any GPU, and built from the standard blocks the book explains (decoder-only,
 with grouped key and value heads). Where a chapter is clearer with a different model, it says why.
-
-## Sources
-
-The explanations follow the structure of Ted Kyi's
-[LLM Inference Illustrated](https://tedkyi.github.io/llm-inference/), which is the best visual
-treatment of this subject. All text, figures and code here are written from scratch.
