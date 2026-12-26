@@ -24,6 +24,7 @@ book:
     - 06-smaller-cache.qmd
     - 07-scheduling.qmd
     - 08-speculative-decoding.qmd
+    - 09-attention-kernels.qmd
 
 format:
   html:
