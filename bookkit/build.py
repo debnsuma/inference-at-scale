@@ -87,6 +87,7 @@ def build_figures() -> dict[str, Fig]:
     mem = result(PRIMARY, "02-kv-cache", "04_cache_memory")
     cap = result(PRIMARY, "02-kv-cache", "05_serving_capacity")["rows"]
     return {
+        "cover": figures.cover(),
         "shape_demo": figures.shape_demo(),
         "token_stream": figures.token_stream(first),
         "pressures": figures.pressures(),

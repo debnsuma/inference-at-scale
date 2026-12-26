@@ -1,9 +1,9 @@
-"""Finish the rendered site: list every chapter's sections in the left-hand index.
+"""Finish the rendered site: show the sections of the open chapter in the left-hand index.
 
     python -m bookkit.site book/_book
 
-Quarto's book sidebar shows chapter titles only. This adds the section headings under each
-chapter, on every page, so a reader can see what the whole book covers at a glance.
+Quarto's book sidebar shows chapter titles only. This lists the section headings under the
+chapter being read, and numbers the front page 0 so it sits in line with the chapters.
 """
 
 from __future__ import annotations
@@ -38,17 +38,21 @@ def main(site: Path) -> None:
             continue
 
         def add(match, current=page.name):
-            target = match.group(2)
+            target, link = match.group(2), match.group(1)
+            if target == "index.html":
+                link = link.replace('<span class="menu-text">', '<span class="menu-text">'
+                                    '<span class="chapter-number">0</span>&nbsp; ', 1)
             items = index.get(target, [])
-            if not items:
-                return match.group(1)
-            links = "".join(f'<li><a href="./{target}#{a}">{t}</a></li>' for a, t in items)
-            here = " here" if target == current else ""
-            return f'{match.group(1)}<ul class="ias-sections{here}">{links}</ul>'
+            if target != current or not items:
+                return link
+            links = "".join(f'<li><a href="#{a}">{t}</a></li>' for a, t in items)
+            return f'{link}<ul class="ias-sections here">{links}</ul>'
 
         page.write_text(LINK.sub(add, html))
     total = sum(len(v) for v in index.values())
     print(f"indexed {total} sections across {len(pages)} pages")
+    if not total:
+        raise SystemExit("no sections found: has Quarto changed its heading markup?")
 
 
 if __name__ == "__main__":

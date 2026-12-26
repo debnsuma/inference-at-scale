@@ -1,4 +1,4 @@
-# Welcome {.unnumbered}
+# Start here {.unnumbered}
 
 ::: lede
 A language model is trained once and then asked for answers millions of times. This book is about that second part: what happens when a model answers, why it costs what it costs, and how to serve many people at once.
@@ -6,6 +6,12 @@ A language model is trained once and then asked for answers millions of times. T
 
 ::: wip
 This book is a work in progress. Chapters are added and revised as they are written.
+:::
+
+::: {#fig-cover}
+{{< include _generated/fig_cover.html >}}
+
+Inference at scale in one picture. Many people send requests to the same model at the same time, and each one gets an answer written a token at a time.
 :::
 
 ## What makes this book different
@@ -21,6 +27,42 @@ Most explanations of inference stop at the idea. This one connects every idea to
 Read a chapter with a terminal open. Each one ends with the commands that reproduce its numbers. The code lives in the same repository as the book, one folder per chapter.
 
 You need Python, a little PyTorch, and a rough idea of what a transformer is. The parts of the transformer that matter for inference are explained again where they are needed.
+
+## One letter, one colour
+
+Every size that matters has a letter, and every letter has a colour. The colour is the same in a figure, in an equation, in a sentence and in a code comment.
+
+| Letter | Meaning |
+|---|---|
+| [S]{.dS} | Sequence length: the number of tokens so far |
+| [D]{.dD} | Model width: the length of the vector that represents one token |
+| [H]{.dH} | Number of attention heads |
+| [d]{.dd} | Head width, [D]{.dD} / [H]{.dH} |
+| [L]{.dL} | Number of layers |
+| [V]{.dV} | Vocabulary size |
+| [B]{.dB} | Batch size: sequences processed together |
+
+So a shape written ([S]{.dS}, [D]{.dD}) is a table with one row per token and one column per feature.
+
+## Tensors are drawn to scale
+
+::: {#fig-shapes}
+{{< include _generated/fig_shape_demo.html >}}
+
+A tall tensor holds many tokens and a wide one holds many features. Each edge has the colour of the dimension it measures, with the letter beside it. The dark tag is the name of the tensor and is never a dimension. A stack means there is one such tensor per attention head.
+:::
+
+## Multiplication is written with a star
+
+Every product is written with `*`, as in $2 * \dL * \dS$. Between two matrices, `*` means matrix multiplication, which Python writes as `@`.
+
+## Numbers come from runs
+
+A number in the text, a row in a table and a point on a chart are all read from result files that the scripts wrote on a real machine. If you run the scripts yourself, your files appear next to ours under `results/`.
+
+## Figures that link to code
+
+When a figure sits beside a listing, its blocks are numbered. Point at a block, or select it, to highlight the lines that implement it. It works in the other direction too. The line numbers are the real line numbers of the file named above the listing.
 
 ## The machines behind the numbers
 

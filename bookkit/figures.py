@@ -256,3 +256,29 @@ def pressures() -> Fig:
     for x, y, title, sub in cards:
         f.box(x, y, 230, 60, title, sub, big=True)
     return f
+
+
+def cover() -> Fig:
+    """The book in one picture: many requests share one model, and each gets its answer in tokens."""
+    f = Fig(720, 250, "Many requests share one model and each receives its answer token by token")
+    rows = [(34, 3, 5), (84, 5, 3), (134, 2, 6), (184, 4, 4)]  # y, prompt cells, answer cells
+    f.tag(20, 4, "many requests")
+    f.tag(700, 4, "many answers, token by token", "end")
+    f.rect(300, 58, 120, 140, "f-box dark")
+    f.text(360, 124, "one model", "f-lbl head inv", "middle")
+    f.text(360, 146, "on shared GPUs", "f-lbl small inv", "middle")
+    for i, (y, n_in, n_out) in enumerate(rows):
+        port = 80 + i * 32
+        f.rect(20, y, 64, 28, "f-chip")
+        f.text(52, y + 19, f"user {i + 1}", "f-lbl small", "middle")
+        for c in range(n_in):
+            f.rect(96 + c * 18, y + 7, 14, 14, "f-cell cached")
+        f.wire([(96 + n_in * 18 + 4, y + 14), (250, y + 14), (270, port), (299, port)])
+        f.wire([(420, port), (450, port), (470, y + 14), (488, y + 14)])
+        for c in range(n_out):
+            f.rect(494 + c * 18, y + 7, 14, 14, "f-cell hot" if c == n_out - 1 else "f-cell cached")
+        for c in range(n_out, n_out + 2):
+            f.rect(494 + c * 18, y + 7, 14, 14, "f-chip ghost")
+    f.text(360, 236, "every square is a token; the marigold one is being written now",
+           "f-lbl small mute", "middle")
+    return f
