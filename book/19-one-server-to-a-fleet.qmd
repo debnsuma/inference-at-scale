@@ -1,0 +1,307 @@
+# From one server to a fleet {#sec-fleet}
+
+::: lede
+However well one server is tuned, there is a number of requests a second beyond which it cannot go. Past that point the answer is more servers, and the moment there are several, new questions appear that a single server never had to ask: which of them should take this request, should the request be taken at all, how many servers should be running right now, and what does a token cost when all of that is added up.
+:::
+
+## When one server is full
+
+A server has a ceiling. The one measured in this chapter finishes about {{< var c19.a100.one.hit_rps >}} requests a second on a good day and {{< var c19.a100.one.miss_rps >}} on a bad one, and nothing clever inside it changes what happens when requests arrive faster than that. Each second more requests come in than go out, the line of waiting requests grows, and it keeps growing for as long as the traffic lasts. A request that joins a line which is a minute long waits a minute, whatever the model and whatever the GPU.
+
+There are two more reasons not to rely on one server. It will sometimes stop, for a fault or an upgrade, and the service stops with it. And traffic is not steady: a machine large enough for three in the afternoon is mostly idle at three in the morning, at the same price per hour.
+
+The remedy for all three is the same. Run several complete, independent copies of the server and spread the requests over them. Each copy is called a **replica**. A replica has its own GPU, its own copy of the weights and its own KV cache, and shares none of them. This is different from spreading one model across several GPUs, as the chapter on one model on several GPUs describes: that makes one large model fit, and its GPUs must talk to each other at every layer. Replicas never talk to each other at all. A group of replicas serving the same model is a **fleet**.
+
+Something has to stand in front of the fleet and decide where each request goes. That is the **router**, and it is the one new component of this chapter.
+
+::: {#fig-c19-fleet}
+{{< include _generated/fig_c19_fleet.html >}}
+
+A fleet. Every replica holds the whole model. What differs between them is what they happen to remember: the squares are the prompt prefixes each replica has kept.
+:::
+
+The router looks like a detail and turns out to decide a great deal. The chapter takes its questions in order: which replica gets a request, whether a request should be accepted at all, how many replicas should exist at this moment, and what all of it costs for each million tokens.
+
+A word on what is real here. The A100 server used in this book has {{< var c19.a100.route.replicas >}} GPUs. In this chapter each GPU plays one replica, a separate process with its own copy of `{{< var model >}}`, behind a small router that replays recorded traffic in real time. The routing, admission and scaling-out results are **measured** on those replicas. Watching a fleet grow from two replicas to sixteen under a surge, or running replicas for hours at different levels of idleness, cannot be done on one machine. Those parts are **simulated** from times measured on a real replica, and each such result is labelled as simulated where it appears. One caveat: in a real fleet each request crosses a network between router and replica. Here they are processes on one machine, so that delay, usually around a millisecond inside a data centre, is not in the numbers.
+
+## One replica, measured
+
+Before routing anything, we need to know what one replica does with one request, because every later number is built from it.
+
+The traffic in this chapter comes from **tenants**. A tenant is one customer of the service: an application with its own long set of instructions, sent at the start of every request, followed by a short question that changes each time. Here the shared part, the **prefix**, is {{< var c19.a100.one.prefix >}} tokens, the question is {{< var c19.a100.one.question >}} tokens and the answer {{< var c19.a100.one.answer >}} tokens. An assistant with a long handbook, a set of tool descriptions or a retrieved document produces requests of this shape all day.
+
+@sec-kv showed that the keys and values of a token depend only on that token and the ones before it. So the keys and values of a tenant's prefix are the same in every one of its requests, and a replica that keeps them after the first request can skip the prefix in the second. The chapter on prefix reuse at scale builds a careful data structure for this. Here the simplest form is enough: a dictionary from tenant to the KV cache of its prefix.
+
+{{< include _generated/code_c19_serve.html >}}
+
+If the tenant's prefix is in the dictionary the request is a **hit**: the cache is taken out and the model starts from it. Otherwise it is a **miss**, and the replica reads the whole prefix first. Either way the question goes in next, the first token comes out, and the rest are decoded one at a time as in @sec-kv. At the end the rows this request added are cut off again, so what goes back into the dictionary is the prefix alone.
+
+Two choices in this code are deliberately modest.
+
+The first is `SLOTS = 6`: a replica keeps at most six prefixes and drops the one used longest ago when a seventh arrives. One kept prefix of this length occupies about {{< var c19.prefix_gb >}} GB for this small model, so an 80 GB GPU could hold far more. The limit is tight on purpose. A real service has thousands of tenants and a much larger model, and its replicas can keep only a small fraction of all prefixes. Six slots and two dozen tenants put this small experiment in the same position.
+
+The second is that a replica answers one request at a time. A production replica serves many sequences in the same pass, as the chapter on batching shows. Serving one at a time keeps the code short and makes waiting easy to reason about, and where batching would change a conclusion, the text says so.
+
+The first script starts one replica from nothing and times it.
+
+{{< include _generated/out_c19_one.html >}}
+
+::: {#fig-c19-request}
+{{< include _generated/fig_c19_request.html >}}
+
+One request on one replica, drawn to scale. The marigold part is the prefix being read, and a hit does not have it.
+:::
+
+Look at the time to the first token. On a miss it is {{< var c19.a100.one.miss_ttft >}} ms, nearly all of it the prefix being read. On a hit it is {{< var c19.a100.one.hit_ttft >}} ms, about {{< var c19.a100.one.ttft_ratio >}} times sooner. The whole request shrinks less, by a factor of {{< var c19.a100.one.total_ratio >}}, because writing the answer costs the same in both cases. Even so, that is the difference between a replica that finishes {{< var c19.a100.one.miss_rps >}} requests a second and one that finishes {{< var c19.a100.one.hit_rps >}}. Nothing about the hardware differs between those two numbers, only whether the request landed where its prefix was. Deciding where a request lands is the router's job.
+
+The top half of the output is the other number this chapter needs. A **cold start** is everything between deciding that another replica is needed and that replica's first answer.
+
+::: {#fig-c19-cold}
+{{< include _generated/fig_c19_cold.html >}}
+
+A cold start on one GPU of the {{< var a100.name >}}, to scale, and the number of requests a warm replica answers in the same time.
+:::
+
+The {{< var c19.a100.one.weights_gb >}} GB of weights are read from disk into memory, they are copied to the GPU, and the first request runs slowly because it also loads GPU libraries and grows buffers that later requests reuse. Together that is {{< var c19.a100.one.cold >}} s, as long as {{< var c19.a100.one.cold_requests >}} ordinary requests.
+
+This is close to the best case. The weights were already on this machine's disk, and the operating system still held them in memory from earlier runs. A machine that has never run the model must download the weights first, and a machine that is not yet switched on must boot. Those take minutes and are not measured here. The model is also small: reading and copying grow with the size of the weights.
+
+| | {{< var a100.name >}}, one GPU | {{< var spark.name >}} |
+|---|---:|---:|
+| Cold start | {{< var c19.a100.one.cold >}} s | {{< var c19.spark.one.cold >}} s |
+| First token, miss | {{< var c19.a100.one.miss_ttft >}} ms | {{< var c19.spark.one.miss_ttft >}} ms |
+| First token, hit | {{< var c19.a100.one.hit_ttft >}} ms | {{< var c19.spark.one.hit_ttft >}} ms |
+| Whole request, miss | {{< var c19.a100.one.miss_total >}} ms | {{< var c19.spark.one.miss_total >}} ms |
+| Whole request, hit | {{< var c19.a100.one.hit_total >}} ms | {{< var c19.spark.one.hit_total >}} ms |
+
+On the {{< var spark.name >}} reading a long prefix is slow, so a miss hurts more: the whole request takes {{< var c19.spark.one.total_ratio >}} times longer on a miss than on a hit, against {{< var c19.a100.one.total_ratio >}} on the larger GPU. The slower a machine is at prefill, the more it matters where a request is sent.
+
+## The router and its one decision
+
+Each replica is a process that loads the model, warms up, and then answers whatever arrives in its own queue, one request after another. The router is a loop that reads the recorded traffic. When the arrival time of the next request comes, it picks a replica and puts the request in that replica's queue. When a replica reports that a request is finished, the router notes the times.
+
+{{< include _generated/code_c19_replay.html >}}
+
+The important line is `gpu = pick(tenant, busy)`. Notice how little the router knows when it makes that call: the tenant, and `busy`, one number for each replica saying how many requests were sent there and have not come back. It cannot see which prefixes a replica holds or how long the request in progress will take. Every routing policy is a way of guessing well from those two things.
+
+::: {#fig-c19-policy .column-page-right}
+{{< include _generated/panel_c19_policy.html >}}
+
+Three policies facing the same four replicas. Each highlighted box is the replica that policy picks.
+:::
+
+1. **Round robin** ignores everything and takes the replicas in turn: 0, 1, 2, 3, 0, 1 and so on. It is what a router does when it knows nothing, and it spreads requests perfectly evenly. In the figure the turn has reached replica 1, which happens to be the busiest.
+2. **Least loaded** sends the request to the replica with the fewest unfinished requests, here replica 2 with none. When requests take very different times, as hits and misses do, this evens out the waiting in a way that counting turns cannot.
+3. **Prefix aware** adds the one thing the first two ignore: the tenant. Every tenant has its own fixed order of preference over the replicas, and the request goes to the first replica in that order, its favourite. All requests of one tenant therefore land on the same replica, which is exactly where that tenant's prefix is kept.
+
+The order of preference comes from `favourites`, which scrambles each pair of tenant and replica into a number with a hash function and sorts the replicas by it. Nothing is stored: any router, on any machine, computes the same order for the same tenant. The scheme also behaves well when the fleet changes. If a replica disappears, only the tenants that favoured it move, each to its own second choice, and one of this chapter's tests checks exactly that. A simpler rule such as "tenant number modulo the number of replicas" fails badly: change the number of replicas and almost every tenant moves, so almost every prefix in the fleet is lost at once.
+
+The second detail is the `if`. A tenant that sends a great deal of traffic would bury its favourite while other replicas sat idle. So when the favourite is more than `SPILL` requests behind the least busy replica, the request goes to the second choice, then the third. The price of spilling is a probable miss. The price of not spilling is a wait.
+
+The animation shows why the destination matters so much. It is a drawing, not a measurement: ten requests from five tenants, four replicas with two slots each, and the two policies side by side.
+
+::: {#fig-c19-routing}
+{{< include _generated/anim_c19_routing.html >}}
+
+The same ten requests under round robin and under prefix affinity. A marigold square is a prefix being read in full.
+:::
+
+Round robin does nothing wrong in this picture. It balances the load perfectly and gets no hits at all, because balance was never the thing that mattered.
+
+## Three policies, eight replicas, the same traffic
+
+Now the measurement. The second script starts one replica on every GPU and replays a recorded stretch of traffic once for each policy. There are {{< var c19.a100.route.tenants >}} tenants. Requests arrive at random moments, as independent users produce them, and a few tenants send much more than the rest. The arrival rate is set as a share of what the fleet could do if every request were a hit: a light load of {{< var c19.a100.route.light.load >}}% and a heavy one of {{< var c19.a100.route.heavy.load >}}%.
+
+Three terms first. A service promises its users a limit on the time to the first token, a **service level objective** or SLO, here {{< var c19.a100.route.slo_ms >}} ms. **Goodput** is the number of requests a second answered within that limit, the honest measure of a fleet, since a request answered too late was paid for and pleased nobody. And **p99**, the 99th percentile, is the time that only one request in a hundred exceeds.
+
+{{< include _generated/out_c19_routing.html >}}
+
+::: {#fig-c19-hits}
+{{< include _generated/fig_c19_hits.html >}}
+
+How often a request found its prefix already on the replica it was sent to. Measured on {{< var c19.a100.route.replicas >}} replicas.
+:::
+
+Start with the hits. Round robin and least loaded find the prefix for {{< var c19.a100.route.light.rr.hits >}}% and {{< var c19.a100.route.light.ll.hits >}}% of requests under light traffic: each replica sees all {{< var c19.a100.route.tenants >}} tenants and keeps six prefixes. Prefix aware finds it for {{< var c19.a100.route.light.pa.hits >}}%. It is not 100%, because the first request of every tenant must miss, a request that spills probably misses, and a replica that is the favourite of more than six tenants keeps dropping prefixes.
+
+Under light traffic all three policies answer nearly every request within the target. The median tells them apart. Under round robin and least loaded it is {{< var c19.a100.route.light.rr.p50 >}} ms and {{< var c19.a100.route.light.ll.p50 >}} ms, the time of a miss with no waiting: the typical request reads its whole prefix. Under prefix aware it is {{< var c19.a100.route.light.pa.p50 >}} ms.
+
+The p99 deserves a second look. Under light traffic prefix aware has a p99 of {{< var c19.a100.route.light.pa.p99 >}} ms, against {{< var c19.a100.route.light.rr.p99 >}} ms for round robin and {{< var c19.a100.route.light.ll.p99 >}} ms for least loaded. Least loaded treats the fleet as one pool, so with most replicas idle a request almost never waits. Prefix aware insists on one replica, and if that replica is in the middle of a request, the new one waits behind it while other GPUs are idle. Affinity trades away some of the freedom to use whatever is free, and `SPILL` sets the exchange rate. A replica that batches softens this trade, because a second request joins the pass in progress instead of waiting for it to end. That softening is not measured here.
+
+::: {#fig-c19-p99}
+{{< include _generated/fig_c19_p99.html >}}
+
+The time to the first token that one request in a hundred exceeds. Under heavy traffic the two policies that ignore prefixes fall behind and never catch up.
+:::
+
+Under heavy traffic the picture turns over. Requests now arrive at {{< var c19.a100.route.heavy.rate >}} a second. Round robin answers {{< var c19.a100.route.heavy.rr.good >}}% of them in time and least loaded {{< var c19.a100.route.heavy.ll.good >}}%, with p99 values of {{< var c19.a100.route.heavy.rr.p99 >}} ms and {{< var c19.a100.route.heavy.ll.p99 >}} ms. Prefix aware answers {{< var c19.a100.route.heavy.pa.good >}}% in time, with a p99 of {{< var c19.a100.route.heavy.pa.p99 >}} ms.
+
+The explanation is arithmetic from the first script. A replica finishes {{< var c19.a100.one.hit_rps >}} requests a second when they are hits and {{< var c19.a100.one.miss_rps >}} when they are misses. With mostly misses, {{< var c19.a100.route.replicas >}} replicas cannot finish {{< var c19.a100.route.heavy.rate >}} requests a second, so their queues grew for the whole {{< var c19.a100.route.seconds >}} seconds, and a longer test would have produced worse numbers. With mostly hits the same replicas keep up. The routing policy changed the capacity of the fleet, and not one GPU was added.
+
+:::{.callout-note title="These results depend on the settings"}
+The comparison above was run with six cache slots on each replica, a spill allowance of one and a one-second target. An earlier run with three slots, a spill allowance of two and a half-second target gave the opposite verdict: prefix aware routing had a worse p99 than round robin even under light traffic, because each replica here serves one request at a time, so any wait behind the favourite replica is expensive. Prefix aware routing wins when a replica can hold enough prefixes and a hit is much cheaper than a miss. It is a policy to measure on your own traffic, not one to assume.
+:::
+
+On the {{< var spark.name >}}, which has one GPU, there is nothing to route between, and the script says so and stops:
+
+{{< include _generated/out_c19_routing_spark.html >}}
+
+## Guarding the door
+
+Routing cannot help when there are simply too many requests. Suppose traffic arrives at one and a half times what the fleet can finish. The queues grow every second, each new request waits longer than the last, and it is still computed in full when its turn comes, long after its user stopped caring. The GPUs are completely busy and the goodput is close to zero.
+
+The way out is to refuse some requests at the door, at once, before they cost anything. This is **admission control**. A refused request gets an instant "too busy, try again shortly", a better experience than an answer that arrives too late, and every refusal shortens the wait of the requests behind it.
+
+The simplest rule is a limit on the queue: when every replica already has a certain number of unfinished requests, the next request is refused. The limit used below is the strictest possible, one request, so a request is let in only if some replica is idle. This protects the fleet and it is blind. It refuses whoever arrives next, including tenants that did nothing to cause the overload. A tenant whose flood gets everyone else turned away is called a **noisy neighbour**.
+
+The fairer rule gives each tenant an allowance, and the usual way to keep one is a **token bucket**.
+
+::: {#fig-c19-bucket}
+{{< include _generated/fig_c19_bucket.html >}}
+
+A token bucket. The steady drip sets the long-run rate a tenant may use, and the size of the bucket sets how large a sudden burst may be.
+:::
+
+The bucket fills at a steady rate and has a lid, so it never holds more than a fixed amount. Each request must take its cost out. If there is enough, the request goes in; if not, it is refused. A tenant within its rate never notices the bucket, a tenant that has been quiet may send a short burst, and a tenant that floods empties it within moments and then gets through only at the drip rate.
+
+{{< include _generated/code_c19_bucket.html >}}
+
+The allowance is counted in the model's tokens, not in requests, because tokens are what a request costs: an 8,000-token prompt asks for a hundred times the work of an 80-token one.
+
+The third script sets up the unfair situation. Ordinary traffic from {{< var c19.a100.route.tenants >}} tenants fills half the fleet, and one more tenant sends as much as the entire fleet can do. The same {{< var c19.a100.door.seconds >}} seconds are replayed with no control, with the queue limit, and with an allowance for each tenant of {{< var c19.a100.door.share >}}% of the fleet's capacity, counted in tokens.
+
+{{< include _generated/out_c19_door.html >}}
+
+::: {#fig-c19-door}
+{{< include _generated/fig_c19_door.html >}}
+
+What happened to the ordinary tenants, and how much of the flood was refused, under each rule. Measured on {{< var c19.a100.route.replicas >}} replicas.
+:::
+
+With an open door, only {{< var c19.a100.door.open.good >}}% of the ordinary tenants' requests were answered in time, with a p99 of {{< var c19.a100.door.open.p99 >}} ms, though they had changed nothing about their behaviour.
+
+The queue limit rescues the requests it lets in: their p99 falls to {{< var c19.a100.door.queue.p99 >}} ms. But it refused {{< var c19.a100.door.queue.refused >}} of the {{< var c19.a100.door.quiet >}} ordinary requests, and {{< var c19.a100.door.queue.noisy_refused >}}% of the noisy tenant's. The rule has no idea who caused the problem, so the innocent are turned away as readily as the guilty, and {{< var c19.a100.door.queue.good >}}% of ordinary requests were answered in time.
+
+The token allowance refuses {{< var c19.a100.door.tokens.noisy_refused >}}% of the noisy tenant's requests and {{< var c19.a100.door.tokens.refused >}} of the ordinary ones, and {{< var c19.a100.door.tokens.good >}}% of ordinary requests are answered in time. The noisy tenant is not shut out: it still gets its allowance, far more than an ordinary tenant uses.
+
+A quieter effect is also in the numbers. With the door open, ordinary requests found their prefix {{< var c19.a100.door.open.hits >}}% of the time, and with the allowance {{< var c19.a100.door.tokens.hits >}}%. As a flood spills across the fleet it pushes other tenants' prefixes out of the slots, so the neighbours' requests become more expensive as well as later.
+
+The allowance has a cost: somebody has to choose the number, and here it was set by hand, knowing the fleet's capacity. Too low, and paying tenants are refused while GPUs sit idle. Too high, and it protects nobody. Real services use both rules, an allowance for each tenant and a limit on the whole fleet behind it.
+
+A third tool is explained here but not measured. The fleet can keep **a queue for each tenant** and take the next request from each queue in turn, so a flood lengthens only the flooder's own queue. It needs no rate chosen in advance, at the price of a more complicated scheduler.
+
+## Twice the replicas, twice the traffic?
+
+Replicas share nothing, so a fleet of twice the size should carry twice the traffic. The fourth script checks, with {{< var c19.a100.scale.first >}} replicas and up to {{< var c19.a100.scale.last >}}, using the prefix-aware policy. Traffic and the number of tenants grow with the fleet, so each replica always faces {{< var c19.a100.scale.load >}}% of its capacity.
+
+{{< include _generated/out_c19_scale.html >}}
+
+::: {#fig-c19-scale}
+{{< include _generated/fig_c19_scale.html >}}
+
+Requests a second answered within the target, as the fleet grows. Measured.
+:::
+
+With {{< var c19.a100.scale.first >}} replicas the fleet was offered {{< var c19.a100.scale.n2.rate >}} requests a second and answered {{< var c19.a100.scale.n2.goodput >}} a second in time. With {{< var c19.a100.scale.last >}} it was offered {{< var c19.a100.scale.n8.rate >}} and answered {{< var c19.a100.scale.n8.goodput >}}. That is {{< var c19.a100.scale.gain >}} times the goodput from {{< var c19.a100.scale.replica_gain >}} times the replicas. The smallest run has few requests in it, so its numbers are the noisiest of the three, but the trend is the one that independence promises: replicas do not slow each other down, and capacity grows in step with their number.
+
+The share of prefix hits is not the same at every size ({{< var c19.a100.scale.n2.hits >}}% with {{< var c19.a100.scale.first >}} replicas, {{< var c19.a100.scale.n8.hits >}}% with {{< var c19.a100.scale.last >}}), because more replicas and more tenants give a request more ways to spill away from its favourite. And these replicas sit in one machine, so the experiment says nothing about the router as a bottleneck in a fleet of hundreds.
+
+## Autoscaling and the price of a cold start
+
+Traffic rises and falls. An **autoscaler** is a loop that watches the fleet and adds or removes replicas to follow it. It has to decide what to watch, and it has to live with the fact that a new replica takes time to become useful.
+
+How busy the GPUs are is a poor signal for this workload, because a GPU decoding one sequence and a GPU decoding thirty-two in the same pass both report that they are busy. The signals that work are the ones users feel: requests waiting or in progress for each replica, time to the first token, or goodput. The autoscaler below counts the requests in the fleet, averages over ten seconds so that one busy second does not order hardware, and asks for enough replicas to keep each one busy {{< var c19.busy_target >}}% of the time, up to a limit of {{< var c19.most >}}.
+
+{{< include _generated/code_c19_scaler.html >}}
+
+Everything from here to the end of this section is **simulated**. The fleet that grows to sixteen replicas does not exist. What is real is the pair of numbers the script measures on one replica before it begins: the time of one request and the time of a cold start. The simulator is a few lines of bookkeeping. Each replica is a single number, the moment it will be free, and each request goes to the replica that will be free soonest.
+
+{{< include _generated/code_c19_simulate.html >}}
+
+A new replica enters the list with a free moment `cold` seconds in the future, which is all a cold start is from a queue's point of view. One of the chapter's tests compares the simulator with a formula from queueing theory for the one case that has an exact answer, a single server with fixed service time and random arrivals, and they agree within a few percent.
+
+The scenario is a surge. For {{< var c19.a100.surge.surge_at >}} seconds two replicas handle calm traffic comfortably. Then, within one second, traffic becomes four times larger and stays there. Four cases differ only in how long a new replica takes to become useful: no time, because spares were already running; the cold start measured on this machine; the same plus an **assumed** {{< var c19.a100.surge.new_machine >}} seconds for a new machine to boot and fetch its weights; and that case again with impatient clients, who give up after {{< var c19.a100.surge.timeout >}} seconds and send the request again, at most twice.
+
+{{< include _generated/out_c19_surge.html >}}
+
+::: {#fig-c19-surge}
+{{< include _generated/fig_c19_surge.html >}}
+
+Simulated share of requests that missed the target, for the same surge. Only the time a new replica needs is different between the first three rows.
+:::
+
+With spare replicas already warm the surge is barely felt: {{< var c19.a100.surge.warm.late >}}% of requests are late and the worst of them waits {{< var c19.a100.surge.warm.worst >}} s. With the measured cold start of {{< var c19.a100.surge.cold >}} s, {{< var c19.a100.surge.local.late >}}% are late and users feel the surge for {{< var c19.a100.surge.local.bad >}} s.
+
+Add the assumed {{< var c19.a100.surge.new_machine >}} seconds for a new machine, and the same autoscaler facing the same traffic lets {{< var c19.a100.surge.machine.late >}}% of all requests miss the target. The worst waits {{< var c19.a100.surge.machine.worst >}} s, and users are still waiting too long {{< var c19.a100.surge.machine.bad >}} s after the surge began. The autoscaler reacted just as quickly as before. For the length of the cold start the fleet simply has two replicas and four times the traffic, and the backlog built up in that time must then be worked off.
+
+Look also at the replicas at the end: {{< var c19.a100.surge.warm.replicas >}} in the first case and {{< var c19.a100.surge.machine.replicas >}}, the most allowed, in the third. While the autoscaler waits it keeps seeing a growing backlog and keeps ordering. A slow cold start is paid for twice, in late requests and in hardware bought in a panic.
+
+The last case is the dangerous one. Clients that give up after {{< var c19.a100.surge.timeout >}} seconds and ask again turn {{< var c19.a100.surge.requests >}} requests into {{< var c19.a100.surge.herd.attempts >}} attempts. The replicas cannot know that a client has left, so they compute {{< var c19.a100.surge.herd.wasted >}} answers nobody is waiting for, which delays the retries, which then time out as well. {{< var c19.a100.surge.herd.late >}}% of attempts are late and the fleet is still behind when the simulation ends. This is a **thundering herd**: many clients doing the same thing at the same moment, each making it worse for the others. Here every client retries at most twice. With that cap removed, the number of attempts grows without end and the simulated fleet never recovers.
+
+The lessons point three ways. Make the cold start short: keep the weights on the machine's own disk and a few spare replicas warm. Start earlier: scale on a trend or a schedule, before the queue has formed. And make clients patient in the right way, with a limit on retries, a growing pause between them, and some randomness in the pause so that a thousand clients do not return in the same second. Those client-side remedies are described, not simulated. One optimism of the simulation should be named too: it gives a new replica the speed of a hit from its first request, but a real new replica holds no prefixes and starts with misses.
+
+## Capacity and cost per million tokens
+
+The last question is the one a budget asks. Two short formulas answer it, and both start from a measured rate.
+
+How many replicas a service needs follows from its busiest moment:
+
+$$\text{replicas} = \frac{\text{peak requests per second} * \text{seconds per request}}{\text{share of time a replica is busy}}$$
+
+And because a GPU costs the same whether it is working or waiting, the cost of what it produces is its price divided by what it actually produced:
+
+$$\text{dollars per million tokens} = \frac{\text{dollars per GPU hour} * 1{,}000{,}000}{\text{tokens per second} * 3600 * \text{busy share}}$$
+
+The last script fills these in. It measures how many tokens a second one GPU writes when it decodes 1, 8 and 32 sequences together, takes a price of ${{< var c19.a100.cost.price >}} for a GPU hour, which is an **assumption** to replace with your own, and uses the simulator to find out what the busy share does to waiting.
+
+{{< include _generated/out_c19_cost.html >}}
+
+::: {#fig-c19-cost}
+{{< include _generated/fig_c19_cost.html >}}
+
+Cost of a million generated tokens on one GPU of the {{< var a100.name >}} if it were busy all the time, at the assumed price. The throughput is measured.
+:::
+
+Decoding one sequence at a time, the GPU writes {{< var c19.a100.cost.b1.tps >}} tokens a second and a million tokens cost ${{< var c19.a100.cost.b1.dollars >}}. Decoding 32 together it writes {{< var c19.a100.cost.b32.tps >}} a second and a million cost ${{< var c19.a100.cost.b32.dollars >}}: the same GPU, the same hour, and tokens about {{< var c19.a100.cost.batch_gain >}} times cheaper. No routing policy moves the cost as far as what happens inside one replica. The replicas of this chapter serve one request at a time, so they sit at the expensive end of this figure.
+
+These are generated tokens. Prompt tokens are far cheaper, because prefill handles thousands in one pass: @sec-intro measured about {{< var a100.pf.p8192.rate >}} prompt tokens a second on this GPU against {{< var a100.pf.p8192.decode_rate >}} generated ones, which is why input and output tokens are priced separately. A prompt token found in a prefix cache is not processed at all, which is how this chapter's routing policy ends up on the bill.
+
+::: {#fig-c19-busy}
+{{< include _generated/fig_c19_busy.html >}}
+
+Simulated wait that one request in a hundred exceeds, measured in lengths of one request, as replicas are kept busier. One replica alone, and eight sharing the traffic.
+:::
+
+The division by the busy share is the uncomfortable part. A replica busy half the time makes every token cost {{< var c19.a100.cost.u50.factor >}} times the figure above, so the temptation is to run replicas nearly full. But with a single replica busy 90% of the time, one request in a hundred waits longer than {{< var c19.a100.cost.u90.n1 >}} request lengths before it even starts. Idle capacity is the price of short waits.
+
+The second line is better news. Eight replicas sharing one stream of traffic, each busy 80% of the time, have a p99 wait of {{< var c19.a100.cost.u80.n8 >}} request lengths. One replica alone, busy only 50% of the time, has {{< var c19.a100.cost.u50.n1 >}}. A larger pool absorbs bursts that would swamp one server, so large fleets can be run fuller than small ones for the same waiting. The simulation assumes any request can go to whichever replica is free soonest; a fleet that routes by prefix gives up part of that freedom, as the measured p99 under light traffic showed.
+
+The last line of the output puts the first formula to work for an example service: {{< var c19.a100.cost.plan_peak >}} requests a second at the peak, {{< var c19.a100.cost.plan_service >}} s of a replica for each, and replicas kept 70% busy, comes to {{< var c19.a100.cost.plan_replicas >}} replicas, or ${{< var c19.a100.cost.plan_day >}} a day at the assumed price. Each technique in this book changes one input of that sum: batching and prefix hits shorten the seconds per request, admission control caps the peak, and autoscaling keeps the number of replicas near what the hour needs.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="Round robin spreads requests perfectly evenly. Why did it do badly here?"}
+Because evenness was not what mattered. Each replica keeps only a few prefixes, and round robin scatters every tenant's requests over all replicas, so a request rarely lands where its prefix is. Each miss means reading the whole prefix again, which makes the first token late and uses up capacity that a hit would have left free.
+:::
+
+::: {.callout-note collapse="true" title="Why is a tenant's allowance counted in tokens and not in requests?"}
+The work a request asks for is proportional to its tokens. Two requests can differ a hundredfold in cost, and a limit on the number of requests treats them as equal. A tenant could stay under a request limit and still take most of the fleet with a few enormous prompts.
+:::
+
+::: {.callout-note collapse="true" title="A fleet's routers use 'tenant number modulo the number of replicas' to pick a replica. One replica is added. What happens?"}
+Almost every tenant is now sent to a different replica than before, so almost every kept prefix in the fleet becomes useless at the same moment and the fleet is flooded with misses, exactly when it was being enlarged because it was short of capacity. An order of preference for each tenant avoids this: only the tenants that now prefer the new replica move.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: our GPUs are at 100% utilisation, so the fleet is working as well as it can."}
+Fully busy GPUs say that work is being done, not that it is useful. An overloaded fleet is fully busy while almost every answer arrives too late, and a GPU decoding a single sequence is as "busy" as one decoding thirty-two. The measure that matters is goodput: requests answered within the promised time.
+:::
+
+## What to remember
+
+- A fleet is several independent replicas of one model behind a router. Replicas share nothing, so capacity grows in step with their number.
+- The router knows only the tenant and how many unfinished requests each replica has. Sending a tenant's requests to the replica that kept its prefix turns expensive misses into cheap hits, and a load check keeps a popular tenant from burying its favourite.
+- When there is too much traffic, refuse early. A queue limit protects the fleet; an allowance of tokens for each tenant also protects the tenants from each other.
+- A new replica is useless for the length of its cold start. Autoscaling works only as well as that time is short, and client retries can turn a slow recovery into none.
+- Cost per million tokens is the GPU's hourly price divided by the tokens it really produced. Batch size and the busy share move it far more than the price does, and the busy share is paid for in waiting.

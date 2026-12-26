@@ -34,6 +34,7 @@ book:
     - 16-choosing-the-next-token.qmd
     - 17-less-overhead-per-step.qmd
     - 18-an-engine-end-to-end.qmd
+    - 19-one-server-to-a-fleet.qmd
 
 format:
   html:
