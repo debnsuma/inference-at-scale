@@ -157,7 +157,7 @@ def main(book: Path) -> None:
     if missing:
         raise SystemExit(f"the PDF has no destination for {missing[:3]}: contents links would be dead")
     final = print_pdf(slot.sub(lambda m: str(where[m.group(1)]), page))  # pass 2: real numbers
-    links = sum(len(p.get("/Annots") or []) for p in final.pages[:3])
+    links = sum(len(p.get("/Annots") or []) for p in final.pages[:10])
     print(f"wrote {out.relative_to(book.parent)}: {len(final.pages)} pages, "
           f"{len(slot.findall(page))} contents entries, {links} links on the opening pages")
 

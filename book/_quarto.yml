@@ -22,6 +22,7 @@ book:
     - 04-batching.qmd
     - 06-smaller-cache.qmd
     - 07-scheduling.qmd
+    - 08-speculative-decoding.qmd
 
 format:
   html:

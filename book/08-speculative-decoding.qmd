@@ -1,0 +1,288 @@
+# Speculative decoding {#sec-speculative}
+
+::: lede
+A large model writes one token per pass, and most of the GPU waits while it does. Speculative decoding lets a small, fast model guess the next few tokens and has the large model check all of the guesses in a single pass. When the guesses are good, several tokens are written for the price of one pass, and the text is the text the large model would have written anyway.
+:::
+
+## One token per pass, and a GPU with time to spare
+
+@sec-intro measured an odd thing about decode. A pass that carries a single token through the model takes almost as long as one that carries a few hundred, because for so little arithmetic the time goes on fixed costs. A GPU that is decoding for one user is a large engine idling. Yet it cannot go faster, because token ten cannot be computed before token nine exists.
+
+The whole chapter hides in that last sentence. The model has to wait for token nine only because nobody knows what token nine is. Suppose a friend handed us a slip of paper saying "the next four tokens will be these". Then we could feed all four into the model in one pass, exactly as prefill feeds in a whole prompt. The model would return, for each of them, what *it* would have written at that place, and we could see whether the slip was right.
+
+So the question worth measuring is how much more a pass costs when it carries several new tokens instead of one. The first script takes `{{< var c08.target >}}`, a model of {{< var c08.target_params >}} billion parameters, fills its KV cache with {{< var c08.context >}} tokens of context, and times a single pass over 1, 2, 4, 8, 16 and 32 new tokens.
+
+{{< include _generated/out_c08_verify_cost.html >}}
+
+Each line is one size of pass. Read the first figure on each line, the target with one conversation. One new token takes {{< var c08.spark.pass1 >}} ms. Sixteen take {{< var c08.spark.pass16 >}} ms, which is {{< var c08.spark.pass16_ratio >}} times the cost of one, not sixteen times. Leave the batch figures aside for the moment. The section on costs returns to them.
+
+::: {#fig-c08-pass-cost}
+{{< include _generated/fig_c08_pass_cost.html >}}
+
+The time of one pass of the large model as it carries more new tokens. For a single conversation the line is flat. Measured on the {{< var spark.name >}}.
+:::
+
+This is the opening. For one conversation, *checking* tokens that are already known is nearly free. *Writing* them is what is slow. If something cheap could tell us the next few tokens in advance, the large model could confirm them in bulk.
+
+The last figure on each line introduces that something. `{{< var c08.draft >}}` is a smaller model of the same family, with {{< var c08.draft_params >}} billion parameters. One of its passes takes {{< var c08.spark.draft1 >}} ms here, {{< var c08.spark.cost_ratio >}} of a pass of the large model. Keep that ratio in mind. It decides a great deal later on.
+
+## Guess cheaply, check in bulk
+
+Think of a senior engineer writing a report with a junior colleague. The junior types ahead, a few words at a time, quickly and usually sensibly. The senior reads what was typed in one glance and stops at the first word they would not have chosen. Everything before that word stays. That word is replaced with the senior's own. Everything after it is thrown away, because it was written to follow a word that is no longer there. Then the junior types ahead again. The finished report is exactly what the senior would have written alone, only sooner, because glancing over four words is quicker than composing them.
+
+In speculative decoding the junior is the **draft model** and the senior is the **target model**. The target is the model whose answers we want. The draft is any model that is much cheaper to run and agrees with the target reasonably often. That it agrees at all may seem surprising, but a great deal of text is easy. Once a word has begun, its ending is rarely in doubt, and after "one of", the word "the" needs no large model.
+
+The animation plays one **round**, with tokens taken from the run later in this chapter.
+
+::: {#fig-c08-round}
+{{< include _generated/anim_c08_round.html >}}
+
+One round. The draft guesses {{< var c08.k >}} tokens, one small pass each. The target reads all of them in one pass and writes its own choice for every place. The guesses are kept up to the first disagreement.
+:::
+
+Step through it slowly, because one detail is easy to get wrong. The target's pass takes the newest token of the text and the {{< var c08.k >}} guesses as input, and like any pass it returns a prediction after *every* input position. Its prediction after the newest token is what it would write first, so that is compared with guess 1. Its prediction after guess 1 is compared with guess 2, and so on. Each prediction assumes that the guesses before it were right.
+
+That is why the comparison runs from the left and stops at the first miss. In the round shown, the draft began with "{{< var c08.shown.first >}}" and the target agreed. Then the draft wrote "{{< var c08.shown.wrong >}}" where the target wanted "{{< var c08.shown.right >}}". Every later prediction in that pass was computed as if the text continued with "{{< var c08.shown.wrong >}}", which it does not. Even where they match the draft's later guesses they are worthless, because both were built on a token that has just been struck out.
+
+The target contributes more than a verdict. At the place of the first wrong guess it has already computed the right token, so the round writes that token too. If every guess is right, its prediction after the last guess is a further token nobody had to guess. Either way a round writes at least one token, the target's own. Speculative decoding can therefore never need *more* passes of the target than ordinary decoding. What it can do is waste the draft's time.
+
+## The greedy form, built from scratch
+
+The simplest version uses greedy decoding, where each model writes its single most likely token. A guess is accepted when it equals the token the target would have picked. Here is the loop, beside the five blocks of a round.
+
+::: {#fig-c08-loop .column-page-right}
+{{< include _generated/panel_c08_round.html >}}
+
+One round of greedy speculative decoding, and the loop that carries it out. `tokens` is the text so far, `k` the number of guesses per round.
+:::
+
+1. **Draft.** The draft runs `k` ordinary decode steps, each feeding its own previous guess back in. This part is sequential, and affordable only because the draft is small.
+2. **Verify.** The newest token of the text and the `k` guesses go through the target in one pass of `k + 1` tokens. The top score at each position gives `choice`: the target's own token for each of the `k` places, plus one more.
+3. **Compare.** `agree` holds a 1 wherever a guess equals the target's choice. The running product `cumprod` turns everything after the first 0 into 0, so its sum is `n`, the length of the matching run.
+4. **Commit.** The text grows by the `n` kept guesses and by `choice[n]`, the target's own token at the next place.
+5. **Roll back.** Both models now remember guesses that were thrown away, and that memory has to be undone.
+
+The fifth block is the new part. Both models decode with a KV cache, as in @sec-kv, and a cache gains a row for every token that passes through the model. Some of the rows gained in this round belong to guesses that were rejected. If they stayed, the next pass would attend to tokens that are not in the text.
+
+::: {#fig-c08-rollback}
+{{< include _generated/fig_c08_rollback.html >}}
+
+The keys of one head of the target across the round of the animation. Marigold rows were added by the verifying pass. After the rollback only the rows of kept tokens remain.
+:::
+
+Undoing them is simple, for the same reason the cache works at all. The row of a token depends on that token and the ones before it, and on nothing after. So the rows of the tokens we keep are already exactly right, and the discarded rows are just cut off the end:
+
+{{< include _generated/code_c08_rollback.html >}}
+
+Each cache always covers every token of the text except the newest, because the newest token is what the next pass feeds in. That is why the loop rolls the target back to `S + n` rows: the `S` tokens the text had before the round, plus the `n` kept guesses, with the target's own new token left out as the next input.
+
+Now run it on real models. The script decodes {{< var c08.new_tokens >}} tokens with the target alone, then again with the draft guessing {{< var c08.k >}} tokens per round, prints the first few rounds, and compares the two answers.
+
+{{< include _generated/out_c08_greedy.html >}}
+
+In some rounds the target keeps all {{< var c08.k >}} guesses and adds a token of its own: five tokens for one pass. In others the very first guess is wrong and the target's correction is all the round writes. Over the whole answer the target made {{< var c08.spark.g.rounds >}} passes where decoding alone needed {{< var c08.new_tokens >}}, an average of {{< var c08.spark.g.tpp >}} tokens per pass, and the answer took {{< var c08.spark.g.spec_ms >}} ms instead of {{< var c08.spark.g.alone_ms >}} ms.
+
+That is {{< var c08.spark.g.speedup >}} times faster, which is rather less than {{< var c08.spark.g.tpp >}}. The difference is the draft. Its passes are cheap, not free: {{< var c08.spark.g.draft_share >}}% of the time of this run was spent inside the small model, and {{< var c08.spark.g.wasted >}} of its {{< var c08.spark.g.proposed >}} guesses were thrown away.
+
+## Is it really the same text?
+
+The claim of the method is strong: not a similar answer, the *same* answer, token for token. On this machine the two runs agree on all {{< var c08.spark.g.same >}} tokens. The repository's tests check the same thing on a CPU with small random models, for several values of `k` and for drafts from a perfect copy of the target to an unrelated network.
+
+Then the same script was run on the {{< var a100.name >}}, and it ended like this.
+
+{{< include _generated/out_c08_greedy_a100.html >}}
+
+After {{< var c08.a100.g.same >}} identical tokens the two answers part. Nothing is broken. These models are served in 16-bit numbers, which carry between two and three significant decimal digits. A score of the size these have can only be stored as a multiple of {{< var c08.tie.step >}}. At token {{< var c08.tie.position >}} the two candidates printed above had scores only {{< var c08.tie.gap >}} apart, of the order of one such step. A pass over five tokens and a pass over one do the same arithmetic in a different order, so their rounding errors differ slightly, and here that tipped the choice one way in one run and the other way in the other. From that token on the two texts continue differently, each a legitimate greedy answer of the same model. To show that rounding is the whole story, the script repeats the comparison in 32-bit numbers, which are some 65,000 times finer. There the two answers are identical on both machines, all {{< var c08.a100.g.same32 >}} tokens.
+
+So the precise statement is this. Greedy speculative decoding makes the same choices as the target alone, except where the target is undecided to within its own rounding error. There a different order of arithmetic may break the tie differently, just as it may when the same model runs on another GPU.
+
+## The sampling form
+
+Chat applications rarely decode greedily. They **sample**: the scores are turned into probabilities and the next token is drawn at random according to them. Now the target has no single choice to compare a guess with. It has a distribution, written $p$, and the draft has its own, $q$. We need a way to use tokens drawn from $q$ and still end up with tokens distributed exactly as $p$.
+
+The rule that achieves this has two parts. Let $x$ be the token the draft drew.
+
+- **Accept** $x$ with probability $\min\left(1, \frac{p(x)}{q(x)}\right)$. If the target likes $x$ at least as much as the draft does, it is always kept. If the draft was overconfident, it is kept only in proportion.
+- **On rejection**, draw a replacement from the leftover distribution $\frac{\max(0,\; p - q)}{\sum \max(0,\; p - q)}$: the tokens the target wants more often than the draft offers them, in proportion to the shortfall.
+
+A two-token example shows why this works. Let the target say A with probability 0.7 and B with 0.3, while the draft says 0.5 and 0.5. Half the time the draft proposes A. The ratio 0.7 / 0.5 is more than 1, so A is always accepted: 0.5 of all outcomes. The other half of the time it proposes B, with ratio 0.3 / 0.5 = 0.6. So B is accepted in 0.5 * 0.6 = 0.3 of all outcomes, exactly what the target wants for B, and rejected in the remaining 0.2. The leftover distribution has all its weight on A, the only token the draft undersupplied, so those 0.2 become A. In total A appears 0.5 + 0.2 = 0.7 of the time, and the draft's opinion has vanished from the result.
+
+::: {#fig-c08-residual}
+{{< include _generated/fig_c08_residual.html >}}
+
+A target $p$ and a poor draft $q$ over six tokens. Accepted guesses supply the overlap. The grey excess is rejected, and its total equals the marigold shortfall that resampling fills in.
+:::
+
+The general argument is the same sum with letters. A round ends with token $x$ either through an accepted guess or through a replacement:
+
+$$P(x) = q(x) * \min\left(1, \frac{p(x)}{q(x)}\right) + P(\text{reject}) * \frac{\max(0,\; p(x) - q(x))}{\sum_y \max(0,\; p(y) - q(y))}$$
+
+The first term simplifies to $\min(p(x), q(x))$, the overlap of the two distributions at $x$. The probability of rejecting is whatever is not accepted, $1 - \sum_y \min(p(y), q(y))$. The denominator of the last fraction is the very same number, because $\max(0, p - q) = p - \min(p, q)$ and the $p(y)$ add up to 1. The two cancel:
+
+$$P(x) = \min(p(x), q(x)) + \max(0,\; p(x) - q(x)) = p(x)$$
+
+In @fig-c08-residual this says that the grey and the marigold areas are equal, so moving the rejected mass onto the shortfall rebuilds $p$ exactly. Two more things fall out. The acceptance rate is $\sum \min(p, q)$: the closer the draft is to the target, the more guesses survive. And greedy decoding is a special case. When $p$ puts all its weight on one token, a guess is accepted if it is that token, and otherwise replaced by it.
+
+{{< include _generated/code_c08_token.html >}}
+
+A derivation can be tested by counting. The next script fixes a target $p$ over six tokens and draws {{< var c08.samp.draws >}} tokens through this function, once with a draft close to $p$ and once with a draft that is nearly its opposite.
+
+{{< include _generated/out_c08_sampling.html >}}
+
+Both "output" lines reproduce the target's line, whichever draft was used, and the script would have stopped if any frequency had been off by 0.003. Only the share accepted changes. The close draft has {{< var c08.samp.close_accept >}}% of its guesses accepted and the poor one {{< var c08.samp.poor_accept >}}%, which are the overlaps $\sum \min(p, q)$ of the two pairs, {{< var c08.samp.close_overlap >}}% and {{< var c08.samp.poor_overlap >}}%. A bad draft does not make the output wrong. It makes it slow.
+
+The line marked "shortcut" draws the replacement from $p$ itself, which is tempting and wrong: token 0 comes out {{< var c08.samp.shortcut_first >}} of the time where the target wants {{< var c08.samp.p_first >}}. Tokens the draft likes get two chances, as a guess and again in the redraw.
+
+A full round applies the rule to each guess in order, stops at the first rejection, and, if every guess survives, draws one more token from the target. The last line of the output checks whole rounds: over {{< var c08.samp.seq_runs >}} runs, the frequency of each of the {{< var c08.samp.seq_outcomes >}} possible three-token sequences is within {{< var c08.samp.seq_gap >}} of its probability under the target alone.
+
+## What decides the speed-up
+
+Three numbers decide whether all this is worth doing.
+
+- The **acceptance rate** $\alpha$: the chance that a guess the target judges is kept.
+- The **cost ratio** $c$: the time of one draft pass divided by the time of one target pass.
+- The number of guesses per round, $k$.
+
+Suppose that every guess is accepted with the same probability $\alpha$, independently of the others. The target's own token is always written. The first guess survives with probability $\alpha$, the second only if the first did, with probability $\alpha * \alpha$, and so on:
+
+$$\text{tokens per round} = 1 + \alpha + \alpha^2 + \dots + \alpha^k = \frac{1 - \alpha^{k+1}}{1 - \alpha}$$
+
+A round costs $k$ draft passes and one target pass, which is $k * c + 1$ target passes. Ordinary decoding writes one token per target pass, so
+
+$$\text{speed-up} = \frac{1 - \alpha^{k+1}}{(1 - \alpha) * (k * c + 1)}$$
+
+Try it with numbers. With $\alpha = 0.8$ and $k = 4$ a round writes 1 + 0.8 + 0.64 + 0.512 + 0.41 = 3.36 tokens on average. If the draft costs a quarter of the target, the round costs 4 * 0.25 + 1 = 2 target passes, and the speed-up is 3.36 / 2 = 1.68. Now make the draft cost three quarters of the target. The round costs 4 target passes for the same 3.36 tokens, and the "speed-up" is 0.84: slower than not bothering.
+
+::: {#fig-c08-expected}
+{{< include _generated/fig_c08_expected.html >}}
+
+Tokens per round from the formula. More guesses help only while they are likely to survive. With 6 in 10 kept, the curve is flat after four guesses, near 1 / (1 - 0.6) = 2.5.
+:::
+
+@fig-c08-expected shows the other trap. The numerator can never exceed $1 / (1 - \alpha)$, because a long run of guesses is almost certain to break somewhere, while the denominator grows with every guess. So there is a best $k$, beyond which each extra guess costs a pass and almost never lands. And for the smallest round, $k = 1$, the method pays only if $\alpha > c$: the draft must be right more often than it is expensive.
+
+{{< include _generated/code_c08_expected.html >}}
+
+The function for the speed-up divides that by the cost of a round, with one refinement: `verify_ratio` is the time of the verifying pass over $k + 1$ tokens as a multiple of a one-token pass. For a single conversation the first measurement of this chapter puts it close to 1.
+
+{{< include _generated/code_c08_speedup_fn.html >}}
+
+## Measured: four kinds of prompt, five draft lengths
+
+The next script tests the method and the formula together on four prompts: copying a paragraph, writing a short function, explaining how a refrigerator works, and beginning a strange story. Each is decoded for {{< var c08.sweep_tokens >}} tokens by the target alone and then with 1, 2, 4, 8 and 16 guesses per round. The measured $\alpha$, $c$ and verify ratio of each run are fed into the two functions above.
+
+{{< include _generated/out_c08_sweep.html >}}
+
+Start with the "kept" figure on each line, which is the acceptance rate.
+
+::: {#fig-c08-acceptance}
+{{< include _generated/fig_c08_acceptance.html >}}
+
+The share of the judged guesses that the large model kept, at {{< var c08.k >}} guesses per round, for each kind of prompt.
+:::
+
+The same two models agree almost always when copying, where the next token is sitting in the prompt, and far less often when inventing a story, where many continuations are plausible and the two models have different tastes. An acceptance rate is a property of a draft, a target *and a workload*, never of the models alone.
+
+Next compare each measured speed-up with what the formula says beside it. Real text does not quite obey the assumption that guesses succeed independently, since easy and hard stretches come in clumps. Even so, the predicted speed-up is within a few per cent of the measured one in most rows. It strays furthest for the longest drafts, where a run of only {{< var c08.sweep_tokens >}} tokens holds very few rounds to average over.
+
+::: {#fig-c08-formula}
+{{< include _generated/fig_c08_formula.html >}}
+
+The explanation prompt: speed-up predicted from the measured acceptance rate and pass times, against the speed-up measured.
+:::
+
+::: {#fig-c08-speedup}
+{{< include _generated/fig_c08_speedup.html >}}
+
+Speed-up over the target alone on the {{< var spark.name >}}, for the easiest and the hardest prompt. Below the line, speculative decoding is slower than doing nothing.
+:::
+
+When copying, nearly every guess lands, so longer drafts keep paying, up to {{< var c08.spark.sw.copy.k16.speedup >}} times at 16 guesses. For the story the best setting is a short draft, and from 8 guesses on the method is a loss: at 16 guesses the run takes {{< var c08.spark.worst.slowdown >}} times as long as the target alone, because {{< var c08.spark.sw.story.k16.wasted >}}% of the draft's guesses are thrown away. Of the {{< var c08.spark.runs >}} combinations in the output, {{< var c08.spark.paying >}} are faster than the target alone. The last figure on each line counts the tokens that matched the target alone before the first difference: {{< var c08.spark.identical >}} of the {{< var c08.spark.runs >}} runs matched completely on this machine and {{< var c08.a100.identical >}} on the {{< var a100.name >}}, the rest parting at a near tie.
+
+On that second machine the same script tells a different story.
+
+| Prompt, {{< var c08.k >}} guesses | Guesses kept | Tokens per target pass | Speed-up, {{< var spark.name >}} | Speed-up, {{< var a100.name >}} |
+|:---|---:|---:|---:|---:|
+| Copy a paragraph | {{< var c08.spark.sw.copy.k4.kept >}}% | {{< var c08.spark.sw.copy.k4.tpp >}} | {{< var c08.spark.sw.copy.k4.speedup >}}x | {{< var c08.a100.sw.copy.k4.speedup >}}x |
+| Write code | {{< var c08.spark.sw.code.k4.kept >}}% | {{< var c08.spark.sw.code.k4.tpp >}} | {{< var c08.spark.sw.code.k4.speedup >}}x | {{< var c08.a100.sw.code.k4.speedup >}}x |
+| Explain | {{< var c08.spark.sw.explain.k4.kept >}}% | {{< var c08.spark.sw.explain.k4.tpp >}} | {{< var c08.spark.sw.explain.k4.speedup >}}x | {{< var c08.a100.sw.explain.k4.speedup >}}x |
+| Write a story | {{< var c08.spark.sw.story.k4.kept >}}% | {{< var c08.spark.sw.story.k4.tpp >}} | {{< var c08.spark.sw.story.k4.speedup >}}x | {{< var c08.a100.sw.story.k4.speedup >}}x |
+
+With the same models and the same guesses, speculative decoding hardly ever wins on the {{< var a100.name >}}. Only the copying prompt comes out ahead, and its best result across all draft lengths is {{< var c08.a100.best.speedup >}} times.
+
+The cause is the cost ratio. On the {{< var spark.name >}} a draft pass costs {{< var c08.spark.cost_ratio >}} of a target pass. On the {{< var a100.name >}} it costs {{< var c08.a100.cost_ratio >}}: {{< var c08.a100.draft1 >}} ms against {{< var c08.a100.pass1 >}} ms. The draft has {{< var c08.param_ratio >}} times fewer parameters, yet on the bigger GPU it is barely faster. @sec-kv met the same effect on that machine. On a GPU this large, a one-token pass of a model this small is almost all fixed cost per layer and hardly any arithmetic. The draft has {{< var c08.draft_layers >}} layers and the target {{< var c08.target_layers >}}, a ratio of {{< var c08.layer_ratio >}}, and that, not the ratio of parameters, is what the clock sees. With $c$ near three quarters, the worked example above already predicted a loss.
+
+The lesson is that "a small model" and "a cheap model" are different things. The method needs a draft whose passes are several times cheaper than the target's on the hardware in use: a much shallower draft, or a target large enough that its own passes are dominated by arithmetic.
+
+## Guessing without a second model
+
+The verifying half of the method never asked where the guesses come from. Any source will do, as long as the target checks them, and the cheapest source is no model at all.
+
+**Copying from the page.** When an answer repeats parts of its prompt, as it does when editing code or quoting a document, the next tokens are often already in the text. So take the last few tokens written, look for the most recent earlier place where the same tokens occur, and propose whatever followed them there. This is called **prompt lookup**, or n-gram drafting, after the run of *n* tokens it searches for.
+
+{{< include _generated/code_c08_lookup_guess.html >}}
+
+The guesses cost a list search, there is no second set of weights and no second cache, and when nothing matches the round is simply an ordinary decode step. The next script decodes {{< var c08.lu_tokens >}} tokens on three prompts, matching the last {{< var c08.lu_ngram >}} tokens and copying up to {{< var c08.lu_k >}}, and runs the draft model on the same prompts for comparison.
+
+{{< include _generated/out_c08_lookup.html >}}
+
+| Prompt | Lookup, {{< var spark.name >}} | Draft model, {{< var spark.name >}} | Lookup, {{< var a100.name >}} | Draft model, {{< var a100.name >}} |
+|:---|---:|---:|---:|---:|
+| Edit a function | {{< var c08.spark.lu.edit.speedup >}}x | {{< var c08.spark.lu.edit.draft_speedup >}}x | {{< var c08.a100.lu.edit.speedup >}}x | {{< var c08.a100.lu.edit.draft_speedup >}}x |
+| Summarise a report | {{< var c08.spark.lu.summarise.speedup >}}x | {{< var c08.spark.lu.summarise.draft_speedup >}}x | {{< var c08.a100.lu.summarise.speedup >}}x | {{< var c08.a100.lu.summarise.draft_speedup >}}x |
+| Write a story | {{< var c08.spark.lu.story.speedup >}}x | {{< var c08.spark.lu.story.draft_speedup >}}x | {{< var c08.a100.lu.story.speedup >}}x | {{< var c08.a100.lu.story.draft_speedup >}}x |
+
+Where there is text to copy, lookup saves about a third of the target's passes: {{< var c08.spark.lu.edit.rounds >}} instead of {{< var c08.lu_tokens >}} for the edit. It found something to copy in only a few rounds, but those rounds were long runs of the original function. On the {{< var spark.name >}} the draft model is still the faster of the two, because it also guesses the tokens that are *not* in the prompt and its passes are cheap there. On the {{< var a100.name >}} the order reverses: the draft model's passes cost too much and it loses on every prompt, while lookup, whose guesses are free, keeps its gain. And on the story, where there is nothing to copy, lookup costs nothing: it falls back to ordinary decoding, where the draft model was a loss on both machines.
+
+**Guessing with the target itself.** Other designs keep a learned drafter and remove its cost in a different way. None of them is measured in this chapter, because each needs extra trained weights. One adds a few small extra output heads to the target, trained so that head 1 predicts the next token, head 2 the one after, and so on, all from the same final vector. A single pass then yields the next token and guesses for the following ones, which the next pass verifies. Another trains a tiny network that continues the target's own last-layer vectors, so the draft reuses everything the large model has already computed. A third runs only the first few layers of the target as the draft and the full stack as the verifier, sharing the early part of the cache. All of them feed the same accept-or-correct step built above.
+
+**A tree instead of a chain.** A chain of guesses dies at its first wrong token. If the drafter can offer its two or three best candidates for a place, the round can hedge: keep several continuations, and let the target check all of them at once.
+
+::: {#fig-c08-tree}
+{{< include _generated/fig_c08_tree.html >}}
+
+Five candidate tokens after the newest one, checked in a single pass of six tokens. The mask on the right lets each token look only at its own ancestors, so the branches cannot see each other.
+:::
+
+The trick is the attention mask. The candidates are laid out in one sequence, and each is allowed to attend only to the cached text and to the tokens on its own path back to the root. Sibling branches are hidden from each other, as the future is hidden by the causal mask in @sec-kv. One pass then returns the target's choice after every node, and the round keeps the deepest path whose every token matches. A tree raises the chance that some guess survives each place, at the price of verifying more tokens per pass and of bookkeeping in the cache, which must keep only the rows of the winning path. This chapter does not measure it.
+
+## What it costs
+
+Every technique in this book trades something, and this one trades three things.
+
+**A second model in memory.** The draft's weights take {{< var c08.spark.draft_gb >}} GB beside the target's {{< var c08.spark.target_gb >}} GB, {{< var c08.weights_extra_pct >}}% more. The less obvious cost is that the draft keeps a KV cache of its own for every conversation, and a cache is sized by layers and heads, not by parameters. Here the draft stores {{< var c08.draft_cache_kb >}} KB per token against the target's {{< var c08.target_cache_kb >}} KB, so each conversation needs {{< var c08.cache_extra_pct >}}% more cache memory than before. @sec-kv showed that cache memory, not weights, limits how many users fit.
+
+**Wasted work.** Every rejected guess is a draft pass that produced nothing. When acceptance is low this waste is the whole bill, as the story prompt showed.
+
+**The idle capacity is only idle once.** The spare capacity this method lives on is the same capacity a server uses to decode for many users in one pass. Return to the batch figures of the first output. With {{< var c08.busy_batch >}} conversations sharing each pass, a pass that carries one token per conversation takes {{< var c08.spark.busy1 >}} ms, and one that carries 16 tokens per conversation takes {{< var c08.spark.busy16 >}} ms, {{< var c08.spark.busy16_ratio >}} times as long, where for a single conversation the two cost about the same. Each verifying pass now costs about as much as two ordinary ones, and the gains measured above shrink accordingly. The {{< var a100.name >}}, with far more arithmetic to spare, still verified that batch for {{< var c08.a100.busy16_ratio >}} times the cost of a one-token pass: how much capacity is idle depends on the hardware and on the load. Speculative decoding shortens each user's wait on a lightly loaded server. On a busy one it competes with the other users for the same arithmetic.
+
+A batch adds a second difficulty that a single conversation never meets. In one round, one conversation may keep all of its guesses and its neighbour none. Their caches then need different lengths, while a batched cache is one tensor with one length. An engine has to pad the short rows and mask the padding, or keep the cache in per-conversation blocks, and it has to decide per conversation, from the acceptance it has seen so far, whether guessing is still worth a share of the pass. Speculation across a batch of conversations is not measured here; the single-conversation numbers above are its best case.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="The draft's first guess is wrong. How many tokens does the round write, and how many target passes did it take?"}
+One token, in one target pass: the target's own choice for the first place, which is written whatever the draft guessed. For the target the round is an ordinary decode step. What was lost is the time of the draft's passes.
+:::
+
+::: {.callout-note collapse="true" title="Guess 2 is wrong, and the target's prediction for place 3 happens to equal guess 3. Why is guess 3 still thrown away?"}
+Both were computed on the assumption that guess 2 was part of the text. Guess 2 has been replaced, so they answer a question nobody is asking.
+:::
+
+::: {.callout-note collapse="true" title="A draft is accepted 60% of the time and costs half a target pass. Is one guess per round worth it? Four?"}
+One guess: 1.6 tokens for 1.5 target passes, a speed-up of about 1.07. Four guesses: 1 + 0.6 + 0.36 + 0.216 + 0.13 = 2.31 tokens for 4 * 0.5 + 1 = 3 passes, which is 0.77, a loss.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: speculative sampling with a poor draft produces lower-quality text, because the answer is partly written by the small model."}
+The accept-or-resample rule returns tokens distributed exactly as the target's own distribution, whatever the draft is. A poor draft lowers the acceptance rate, so it costs speed, never quality.
+:::
+
+## What to remember
+
+- For one conversation, a pass of the large model over many known tokens costs about the same as a pass over one. Checking is cheap, and writing is what is slow.
+- A draft model guesses `k` tokens, the target scores them all in one pass, and the guesses are kept up to the first disagreement, plus one token from the target. Both KV caches are then cut back to the tokens that were kept.
+- The greedy form gives the target's own text, and the sampling form, with acceptance probability `min(1, p / q)` and resampling from the positive part of `p - q`, gives the target's own distribution. In 16-bit arithmetic a near tie can still fall differently.
+- Expected tokens per round are `(1 - a^(k+1)) / (1 - a)` and a round costs `k * c + 1` target passes. The acceptance rate depends on the task, and the cost ratio on the hardware.
+- The guesses can come from anywhere: copied from the prompt, from extra heads on the target, or as a tree of candidates checked under a mask. Only the verification makes the output right.
+- It costs a second model, a second cache per conversation and wasted passes on every rejection, and it spends spare GPU capacity that a busy server has other uses for.
