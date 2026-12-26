@@ -28,6 +28,7 @@ book:
     - 11-prefill-decode-split.qmd
     - 14-smaller-weights.qmd
     - 15-forgetting-tokens.qmd
+    - 16-choosing-the-next-token.qmd
 
 format:
   html:
