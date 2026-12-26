@@ -1,0 +1,312 @@
+# Paging the KV cache {#sec-paging}
+
+::: lede
+A server cannot know how long an answer will be until the answer is finished. If it reserves memory for the longest answer possible, most of that memory sits empty. This chapter borrows an old idea from operating systems, cuts the cache into small blocks that are handed out one at a time, and measures how many more conversations fit as a result.
+:::
+
+## A server that has to guess
+
+@sec-kv ended with a formula for how many conversations fit on a GPU: the memory left after the weights, divided by the cache of one conversation. To get a number out of it, the chapter assumed that every conversation fills its whole context, and called the result a ceiling.
+
+Real traffic looks nothing like that. One person asks for a single word, another pastes in a contract, a third asks for an essay and gets one. What makes this awkward is not that requests differ. It is that the server does not know how they differ until it is too late. The length of the prompt is known the moment the request arrives. The length of the answer is known only when the model produces its stop token, and by then every row of the cache has already had to be put somewhere.
+
+Recall what a row is. For every token of a conversation, each layer keeps one key and one value, and @sec-kv measured the total for the model of this book: {{< var c05.row_kb >}} KB per token. This chapter calls that one **token row**. A conversation's cache is a stack of token rows that grows by one with every token generated.
+
+In @sec-kv the stack grew by `torch.cat`: build a new tensor one row longer, copy the old rows into it, discard the old one. For one conversation on a laptop that is fine. A server cannot copy several hundred megabytes for every token of every user. So a serving system asks the GPU for one enormous tensor at start-up, the **pool**, and decides for itself which conversation may use which part of it. From then on, managing the KV cache is bookkeeping: who owns which rows. The obvious way to keep those books wastes more than half of the pool.
+
+## One slab for each sequence
+
+Attention wants the keys of a sequence as one tensor with one row per token, and a tensor is a single unbroken stretch of memory. So the natural design is to give each sequence one unbroken stretch of the pool, a **slab**, and let it fill the slab from the front.
+
+How long should the slab be? It cannot be extended later, because by then the rows just after it belong to someone else. So it must be long enough from the start for the longest the sequence could ever become. Every request carries a limit on the length of its answer, set by the client or by the model's context window. The slab is therefore sized as
+
+$$\text{slab rows} = \text{prompt tokens} + \text{limit on the answer}$$
+
+Picture a restaurant that seats every party at a table big enough for all the friends who might still turn up. A couple who said "there could be ten of us" get a table for twelve, and it stays theirs all evening.
+
+Here is that policy in code. The pool is counted in small units called blocks, and a slab is a run of neighbouring blocks. Read `need` as the size of the slab and `holes` as the list of free stretches. The request takes the first hole that is big enough, which is called **first fit**.
+
+{{< include _generated/code_c05_slab_admit.html >}}
+
+To see what this does, take a pool small enough to print: {{< var c05.tiny.rows >}} token rows, and four requests called A, B, C and D. The script serves them and prints the pool once per step, where one step means that every running sequence gains one token.
+
+{{< include _generated/out_c05_slab_tiny.html >}}
+
+Read the first row of the picture from the left. A's prompt of 6 tokens fills 6 rows. Its slab is 20 rows long, because the client allowed an answer of 14. But A's answer will stop after 3 tokens, so only 3 more rows will ever be written (`a`), and the remaining 11 are held for nothing (`x`). B and C tell the same story in different proportions. Then follow D down the right-hand side. It arrives at step 5 needing {{< var c05.tiny.d_need >}} rows and is admitted at step {{< var c05.tiny.slab_d_step >}}.
+
+::: {#fig-c05-wastes}
+{{< include _generated/fig_c05_three_wastes.html >}}
+
+Two moments from the run above. Rows of a slab that hold nothing are of two kinds, and free rows between slabs are a third kind of waste.
+:::
+
+That small run contains all three ways in which slabs waste memory, and each has a name.
+
+- **Reserved for later.** The rows marked with a small letter will hold a token eventually, but not yet. Until then they are idle, and no other sequence may borrow them. B needed its last row only at the final step, and held it from the first.
+- **Reserved and never used.** The `x` rows were set aside for an answer that turned out shorter than its limit. Operating systems call this **internal fragmentation**: waste inside something that has been allocated.
+- **Gaps.** At step 8, A and C have gone and 36 rows are free, yet D, which needs 24, still waits. The free rows are in two pieces with B between them, and a slab must be one piece. This is **external fragmentation**: memory that is free but cut up into holes of the wrong size.
+
+A toy with four requests proves that the waste exists, not that it matters. So the second half of the script replaces the toy with a pool of {{< var c05.pool_rows >}} token rows, which is {{< var c05.pool_gb >}} GB of cache for this book's model, and a long queue of requests shaped like chat traffic. Prompts have a median of 400 tokens and a long tail, since a few people paste in documents. Clients pick their limits from the round numbers between 256 and 4,096. Answers have a median of 180 tokens and are cut off at the limit. No model runs in this script. Memory is bookkeeping, and the script keeps the books: on every step it classifies every row of the pool.
+
+{{< include _generated/out_c05_slab_real.html >}}
+
+::: {#fig-c05-slab-share}
+{{< include _generated/fig_c05_slab_share.html >}}
+
+The pool under slab allocation, averaged over the measured steps. The marigold part is the only memory that attention ever reads.
+:::
+
+Only {{< var c05.slab.data >}}% of the pool holds a key and a value. The largest share by far, {{< var c05.slab.never >}}%, is reserved for answers that will never be that long. A further {{< var c05.slab.coming >}}% is waiting for tokens that are on their way, and {{< var c05.slab.free >}}% is free but in gaps. The last two lines of the output show what those gaps cost: a request was waiting on {{< var c05.slab.waiting >}}% of the steps, and on {{< var c05.slab.on_gaps >}}% of those the free rows would have held it, had they been in one piece.
+
+The classical cure for gaps is to slide the slabs together, which is called compaction. Here that would mean copying gigabytes of keys and values while users wait, and it would do nothing about the two larger kinds of waste. The real trouble is the rule that a sequence's memory must be one piece.
+
+## An idea borrowed from operating systems
+
+Operating systems met this exact problem decades ago. Programs ask for memory without knowing how much they will end up using, and giving each one an unbroken stretch sized for the worst case ran machines out of memory while most of it sat empty. The solution was **paging**. Physical memory is cut into small pages of equal size. A program believes it has one long, unbroken range of addresses, but that is an illusion kept up by a **page table**: a list that says where each page of the program really lives. The pages can be anywhere, in any order, and a new one is handed over only when it is needed.
+
+Apply the same idea to the KV cache, and the result is called **PagedAttention**.
+
+- Cut the pool into **blocks** of a fixed number of token rows. This chapter uses {{< var c05.block_size >}}, a common choice, so one block is {{< var c05.block_mb >}} MB for this model.
+- Give each sequence a **block table**: a short list in which entry 0 says which block of the pool holds its tokens 0 to 15, entry 1 says which holds tokens 16 to 31, and so on.
+- Hand a sequence a new block only when its last one is full.
+
+Finding a token is one division. With blocks of 4 rows, token 34 of a sequence lives in entry `34 // 4 = 8` of its table, at row `34 % 4 = 2` of whichever block that entry names. The sequence's own numbering is called **logical**, and the block's place in the pool is called **physical**. The table translates one into the other.
+
+The pool needs very little code. It keeps a stack of free blocks, and for each block a count of how many tables point at it. Until the section on sharing a prefix, that count is only ever 0 or 1.
+
+{{< include _generated/code_c05_pool.html >}}
+
+The block table is hardly longer. Its one interesting method makes room for more tokens, and allocates only when the blocks it already has cannot hold them. The two lines about a shared tail also belong to the section on sharing.
+
+{{< include _generated/code_c05_append.html >}}
+
+Now serve the same four requests from the same {{< var c05.tiny.rows >}} rows, this time as {{< var c05.tiny.blocks >}} blocks of {{< var c05.tiny.block >}}.
+
+{{< include _generated/out_c05_paged_tiny.html >}}
+
+The sequences are no longer in one piece. By step 2, B owns the third block and the sixth, with all of C in between, and nothing is wrong with that. Look at step 5. A has finished and its three blocks went back on the free stack. D arrives and is given two of them straight away. It did not wait for anything, and everything was finished by step {{< var c05.tiny.paged_end >}}, where the slabs needed until step {{< var c05.tiny.slab_end >}}. @fig-c05-anim plays both runs side by side.
+
+::: {#fig-c05-anim}
+{{< include _generated/anim_c05_paging.html >}}
+
+The same four requests in the same {{< var c05.tiny.rows >}} rows of memory. Above, each sequence reserves a slab. Below, each is handed a block when its last one fills, and a finished sequence's blocks go to whoever asks next.
+:::
+
+Check the three kinds of waste against the lower strip. Rows reserved for later have shrunk to the unfilled end of each sequence's last block, never more than a block's worth. Rows reserved and never used have shrunk to the same place. And gaps have stopped being waste at all: any free block suits any sequence, so a hole of one block is as useful as a hole of a thousand.
+
+## Attention through a table
+
+All of this would be worthless if attention could not read a cache that is scattered around the pool. It can, and it takes two lines of indexing. @fig-c05-read follows one real sequence from the next script: B, which is {{< var c05.eq.b_len >}} tokens long and owns {{< var c05.eq.b_blocks >}} blocks that are nowhere near each other.
+
+::: {#fig-c05-read .column-page-right}
+{{< include _generated/panel_c05_read.html >}}
+
+Writing one new row and reading every row of sequence B through its block table. The block numbers are the ones the script printed.
+:::
+
+1. **Write the new row.** The token's position gives a logical block and a row. The table turns the logical block into a physical one, and the new key and value are stored there. In the code, `to_block` and `to_row` hold those two numbers for every sequence in the batch.
+2. **Gather the blocks.** `self.table` holds the block table itself. Using it as an index into the pool pulls out this sequence's blocks in logical order, whatever their order in the pool.
+3. **Flatten.** The gathered blocks are laid end to end, which gives a tensor with one row per token: the shape attention has always wanted.
+
+The model itself barely changes. In @sec-kv the attention layer joined the new row to the cache with `torch.cat`. Here it hands the new row to a store and asks the store for everything so far. It does not know, and has no need to know, whether the rows come from one tensor or from a table.
+
+{{< include _generated/code_c05_attention.html >}}
+
+One detail deserves a second look. The gathered tensor is a whole number of blocks, so its tail contains rows this sequence has not written: zeros, or leftovers from a sequence that finished an hour ago. The mask deals with them. A token at position $p$ may read rows 0 to $p$ and nothing after, which hides future tokens and stale rows by the same rule. The same mask lets sequences of different lengths share a batch: a short one is padded with any block at all, and the padding is never read.
+
+A table changes where the numbers are stored and nothing else, so the output must not change. The next script generates three sequences of different lengths together from one pool, and each again on its own with one growing tensor per layer, as in @sec-kv.
+
+{{< include _generated/out_c05_equivalence.html >}}
+
+The three block tables are interleaved, because the three sequences took turns asking for blocks. The tokens are identical all the same, and the scores behind them differ at most in the last digits a 64-bit number can hold. This small model computes in 64 bits on purpose, so that when a sequence is decoded alone and then in a batch, rounding cannot tip a near tie between two tokens. The same comparison runs as an automated test.
+
+## The same requests, served both ways
+
+Now the measurement this chapter has been building towards. Take the long queue of chat-shaped requests and the pool of {{< var c05.pool_rows >}} rows, and serve the queue twice: once from slabs, once from blocks. Nothing else differs, and both runs admit requests in the order they arrive.
+
+{{< include _generated/out_c05_both.html >}}
+
+::: {#fig-c05-shares}
+{{< include _generated/fig_c05_shares.html >}}
+
+The same pool and the same requests. Marigold is memory holding keys and values.
+:::
+
+With blocks, {{< var c05.paged.data >}}% of the pool holds keys and values, against {{< var c05.slab.data >}}% with slabs. The same memory kept {{< var c05.paged.running >}} sequences running at once where slabs managed {{< var c05.slab.running >}}, which is {{< var c05.paged.gain >}} times as many, and in the same number of steps it completed {{< var c05.paged.completed >}} requests where slabs completed {{< var c05.slab.completed >}}. Nothing was added to the machine. The server simply stopped reserving memory for tokens that were never going to exist.
+
+The two lines about evictions are the price. A slab is a promise: once a sequence is admitted, memory for its longest possible answer is guaranteed. Blocks make no such promise. The server admits a request when its *prompt* fits, and hopes that by the time the answer has grown, others will have finished. This is **over-commitment**, the same bet an airline makes when it sells more seats than the plane has. Usually it pays. When it does not, a running sequence asks for a block and the pool is empty.
+
+The loop below is what happens then. The newest sequence is evicted: its blocks are freed, and its request goes back to the front of the queue to start again later.
+
+{{< include _generated/code_c05_grow.html >}}
+
+In this run that happened {{< var c05.paged.preempted >}} times, and {{< var c05.paged.redone >}} token rows had to be computed a second time, which is {{< var c05.paged.redone_pct >}}% of the tokens generated. The server keeps a small share of its blocks back as headroom so that this stays rare, and that headroom is the "free" slice in @fig-c05-shares. Lower it and more sequences fit, but more of them are thrown out half-finished. An engine can also move an evicted sequence's blocks out to ordinary memory and bring them back when there is room, which trades the recomputation for two copies.
+
+These counts are a ceiling set by memory, as in @sec-kv: they assume the GPU can compute a step for that many sequences without slowing down. So the last check uses real tokens. A small transformer with random weights serves {{< var c05.spark.eng.requests >}} requests out of a pool of blocks on the GPU, once with each policy, and the script compares every answer and times every pass.
+
+{{< include _generated/out_c05_serve.html >}}
+
+Every answer is the same under both policies, and a sample of {{< var c05.spark.eng.sample >}} matches the same request generated alone. Memory management changed who was served when, and changed nobody's tokens. Blocks put about {{< var c05.spark.eng.paged.batch >}} sequences into each decode pass where slabs put {{< var c05.spark.eng.slab.batch >}}, so the queue drained in {{< var c05.spark.eng.passes_gain >}} times fewer decode passes.
+
+Now read the lines about time, because they do not say what the count of passes promises. Here are the decode passes, the time of one, and the time from start to finish, on both machines.
+
+| | Passes, slab | Passes, paged | One pass, slab | One pass, paged | Total, slab | Total, paged |
+|---|---:|---:|---:|---:|---:|---:|
+| {{< var spark.name >}} | {{< var c05.spark.eng.slab.passes >}} | {{< var c05.spark.eng.paged.passes >}} | {{< var c05.spark.eng.slab.ms >}} ms | {{< var c05.spark.eng.paged.ms >}} ms | {{< var c05.spark.eng.slab.s >}} s | {{< var c05.spark.eng.paged.s >}} s |
+| {{< var a100.name >}} | {{< var c05.a100.eng.slab.passes >}} | {{< var c05.a100.eng.paged.passes >}} | {{< var c05.a100.eng.slab.ms >}} ms | {{< var c05.a100.eng.paged.ms >}} ms | {{< var c05.a100.eng.slab.s >}} s | {{< var c05.a100.eng.paged.s >}} s |
+
+On the {{< var a100.name >}}, a decode pass costs almost the same whether it carries {{< var c05.a100.eng.slab.batch >}} sequences or {{< var c05.a100.eng.paged.batch >}}. This is the idle capacity that @sec-intro found in every decode step: the pass is mostly fixed cost, so the extra sequences ride along nearly free. Fewer passes then means less time, and the whole run finishes {{< var c05.a100.eng.time_gain >}} times sooner. It is not sooner by the full factor of the passes, because every request still needs a prefill pass of its own, and those are the same in both runs.
+
+On the {{< var spark.name >}} the same code tells a different story. A pass with twice the sequences took {{< var c05.spark.eng.pass_cost >}} times as long, so the time spent decoding barely moved and neither did the total. On that machine a pass of this small model is not mostly fixed cost. It is mostly work that grows with every sequence added: reading that sequence's rows, and before that copying them out of the pool, a cost the last section of this chapter measures.
+
+Both results are worth keeping in mind together. Paging supplies room for more sequences. Room turns into tokens per second only where a pass has capacity to spare.
+
+## Sharing a prefix
+
+The count of tables that point at a block has so far been 0 or 1. Letting it go higher buys something that slabs could never offer.
+
+Most products put the same text in front of every conversation: a system prompt that describes the assistant's role, its tools and its rules, often longer than the user's question. Recall from @sec-kv why caching works at all: a token's key and value depend only on the tokens before it. So the keys and values of a system prompt are the same in every conversation that begins with it, and a server that keeps one copy per user is storing the same numbers hundreds of times.
+
+With block tables, sharing is trivial. To start a conversation that begins with a prefix already in the pool, copy the prefix's *table*, not its blocks, and add one to the count of each block. This is a **fork**.
+
+{{< include _generated/code_c05_fork.html >}}
+
+The count is a **reference count**, and it is what makes giving memory back safe. When a conversation ends, each of its blocks loses one reference. A block returns to the free stack only when its count reaches zero, so a shared prefix survives for as long as anyone still uses it.
+
+One case needs care. Suppose the system prompt is 50 tokens and blocks hold 16. The first three blocks are full. The fourth holds tokens 48 and 49 and has 14 empty rows. Every user's next token belongs in row 2 of that fourth block, and they cannot all write there. The answer is another operating-system classic, **copy-on-write**: a sequence about to write into a block that others share first takes a private copy of it, and writes into the copy.
+
+{{< include _generated/code_c05_copy.html >}}
+
+Those are the two lines of `append` that mention a shared tail. Full blocks are never written to again, so they are never copied. At most one block per user ever is. The same mechanism serves a client who asks for several different answers to one prompt, and a beam search that keeps several candidate continuations alive: the common part is stored once, and each branch forks it.
+
+The script first checks the mechanism on the small model: {{< var c05.share.users >}} users with different questions after the same {{< var c05.share.system >}} tokens, answered from private copies and then from a shared prefix.
+
+{{< include _generated/out_c05_sharing_tiny.html >}}
+
+::: {#fig-c05-sharing-tables}
+{{< include _generated/fig_c05_sharing_tables.html >}}
+
+The block tables the script printed. Every table begins with the same three blocks. The fourth entry differs because each user copied the half-filled block before writing to it.
+:::
+
+The first {{< var c05.share.full >}} blocks of the prefix are each used by {{< var c05.share.refs >}} tables: the prefix itself and {{< var c05.share.users >}} users. The answers are identical to the private ones, and the pool holds {{< var c05.share.shared_blocks >}} blocks where it held {{< var c05.share.private_blocks >}}. Then the script counts blocks at the size of a real deployment: a system prompt of {{< var c05.share.big_system >}} tokens, followed by {{< var c05.share.turn >}} tokens of question and answer for each user.
+
+{{< include _generated/out_c05_sharing_real.html >}}
+
+::: {#fig-c05-sharing}
+{{< include _generated/fig_c05_sharing.html >}}
+
+Cache for users who share a long system prompt. With sharing, each extra user costs only their own turn.
+:::
+
+For a single user, sharing saves nothing, and in fact costs one block: the copy of the half-filled one. For 128 users it stores {{< var c05.share.u128.shared >}} GB where private copies need {{< var c05.share.u128.private >}} GB, a saving of {{< var c05.share.u128.saved >}}%. The end of each line points at a second saving. The system prompt is run through the model once, not once per user, so its share of the prefill time disappears along with its memory.
+
+## Finding the prefix without being told
+
+In the script above, the server was handed its prefix. A real server is not. Requests arrive as plain token ids, and it is up to the server to notice that a new prompt begins like something already in the pool. The richest source of such repeats is not even the system prompt. It is the conversation itself: every turn of a chat sends the whole conversation so far, so everything except the newest question was computed one turn ago.
+
+Two kinds of index are used to find these repeats.
+
+**Hashes of blocks.** Give every full block a key computed from its own tokens and from the key of the block before it.
+
+{{< include _generated/code_c05_hash_keys.html >}}
+
+Because each key folds in the one before, two equal keys mean that the sequences agree on everything up to the end of that block, not only inside it. That is essential. A key and a value depend on all the tokens before them, so a block holding the same sixteen tokens after a different beginning holds different numbers. A lookup hashes the new prompt block by block and stops at the first key it has not seen. This is cheap and fits the block pool exactly, but it shares whole blocks only. A match always ends on a block boundary, and a half-filled last block is never found.
+
+**A radix tree.** Store the cached sequences as a tree in which each node holds a run of tokens, and sequences that begin alike share the nodes of that beginning. The script stores three short sequences and prints the result.
+
+{{< include _generated/out_c05_radix_tiny.html >}}
+
+::: {#fig-c05-radix}
+{{< include _generated/fig_c05_radix_tree.html >}}
+
+The tree the script printed. Reading from the start to any box on the right spells one stored sequence.
+:::
+
+To look a prompt up, walk from the start and match tokens for as long as possible. The place where the walk stops is the longest cached prefix, to the token: the prompt `1 2 3 8` matches {{< var c05.px.tiny_match >}} tokens, although no stored sequence ends there. Inserting a sequence that leaves an existing run part of the way along splits that run in two, which is how `3 4` and `7` came to hang below `1 2`.
+
+{{< include _generated/code_c05_radix_insert.html >}}
+
+A match that ends inside a block is no obstacle for the pool. The new sequence forks the old block table at the matched length, and copy-on-write gives it a private copy of the one block it is about to write into.
+
+**Forgetting.** Finished conversations cannot be kept for ever, so both indexes drop what was used least recently once they hold more than a budget. In the tree only a leaf may go, because an inner node is the beginning of something still cached. The hashes follow the same rule by dropping the deepest block first. Blocks that a running sequence still points at are safe in either case: their reference count is not zero.
+
+The script then replays {{< var c05.px.requests >}} requests from sixty conversations of several turns, behind three different system prompts, and counts the prompt tokens that each index finds in the cache. A token found needs no prefill.
+
+{{< include _generated/out_c05_prefix_hits.html >}}
+
+::: {#fig-c05-prefix-hits}
+{{< include _generated/fig_c05_prefix_hits.html >}}
+
+Prompt tokens that needed no prefill, by how much cache the index may keep.
+:::
+
+With room to keep everything, the tree finds {{< var c05.px.tree_best >}}% of all prompt tokens already in the cache and the block hashes {{< var c05.px.hash_best >}}%. The gap between them is the part of a block lost at the end of every match, and it is small. The size of the cache matters far more than the choice of index: with {{< var c05.px.budget_least >}} tokens of cache the tree finds {{< var c05.px.tree_least >}}% and the hashes {{< var c05.px.hash_least >}}%, because a prefix that was forgotten cannot be found by any index. At the tighter budgets the two trade places by a point or so, since they forget in different units, whole runs against single blocks. This share of prompt tokens served from the cache is the number to watch on a running server. When it falls, either the cache has become too small for the traffic or the traffic has stopped repeating itself.
+
+## What paging costs
+
+Paging has three prices. The first was over-commitment and the evictions it leads to. The other two are the table itself and the size of a block.
+
+**Reading through a table is slower than reading a tensor.** A contiguous cache is read where it lies. A paged one has to be found block by block. The code in this chapter does it the simple way: it gathers the blocks into a new contiguous tensor on every step and then runs ordinary attention, so it pays for a full copy of the keys and values each time. The next script measures that on cache shapes taken from `{{< var model >}}`: one attention step in one layer, for {{< var c05.spark.read.batch >}} sequences of {{< var c05.spark.read.tokens >}} tokens.
+
+{{< include _generated/out_c05_block_read.html >}}
+
+::: {#fig-c05-read-cost}
+{{< include _generated/fig_c05_read_cost.html >}}
+
+One attention step read from a contiguous tensor, and gathered through a table from scattered blocks of several sizes. Measured on the {{< var spark.name >}}.
+:::
+
+Gathering made the step about {{< var c05.spark.read.b16.ratio >}} times as slow as reading the cache in place, and the size of the block changed nothing beyond run-to-run noise: a copy of every row costs the same however the rows are grouped. The faster machine pays much the same proportion.
+
+| Layout | {{< var spark.name >}} | against contiguous | {{< var a100.name >}} | against contiguous |
+|---|---:|---:|---:|---:|
+| contiguous | {{< var c05.spark.read.contiguous >}} ms | 1.0x | {{< var c05.a100.read.contiguous >}} ms | 1.0x |
+| blocks of 1 | {{< var c05.spark.read.b1.ms >}} ms | {{< var c05.spark.read.b1.ratio >}}x | {{< var c05.a100.read.b1.ms >}} ms | {{< var c05.a100.read.b1.ratio >}}x |
+| blocks of 16 | {{< var c05.spark.read.b16.ms >}} ms | {{< var c05.spark.read.b16.ratio >}}x | {{< var c05.a100.read.b16.ms >}} ms | {{< var c05.a100.read.b16.ratio >}}x |
+| blocks of 256 | {{< var c05.spark.read.b256.ms >}} ms | {{< var c05.spark.read.b256.ratio >}}x | {{< var c05.a100.read.b256.ms >}} ms | {{< var c05.a100.read.b256.ratio >}}x |
+
+A serving engine built around paging does not gather. Its attention kernel is written to take the block table as an input and walk it, reading each block where it lies, so that the extra cost is a jump to a new address once per block instead of a copy of everything. That kernel is real engineering work, which is why the technique is named after attention and not after an allocator. The measurement above is the price of doing without one, and every decode pass of the serving run paid it.
+
+**The size of a block is a compromise.** The other half of the same script serves the long queue from blocks of six different sizes.
+
+{{< include _generated/out_c05_block_fit.html >}}
+
+::: {#fig-c05-block-size}
+{{< include _generated/fig_c05_block_size.html >}}
+
+Sequences that fit in the same pool as the block grows. Large blocks bring back the waste that paging removed.
+:::
+
+Each sequence wastes the unfilled end of its last block, which is half a block on average. With blocks of 16 rows that is {{< var c05.fit.b16.slack >}}% of the pool. With blocks of 1,024 it is {{< var c05.fit.b1024.slack >}}%, and the number of sequences that fit falls from {{< var c05.fit.b16.running >}} to {{< var c05.fit.b1024.running >}}. A block of 1,024 rows is a small slab, and it wastes memory the way a slab does.
+
+So why not blocks of one row, which waste nothing? Look at the end of each line. A table entry is needed for every block, so blocks of 1 mean {{< var c05.fit.b1.entries >}} entries for an average sequence where blocks of 16 mean {{< var c05.fit.b16.entries >}}. Every entry is one more jump for the attention kernel and one more item for the allocator to hand out and take back. The same trade made operating systems settle on pages of a few kilobytes, and it is why 16 token rows is a common choice here: at 16 the unfilled rows are already down to {{< var c05.fit.b16.slack >}}% of the pool, and there is little left to gain by going smaller.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A request has a prompt of 100 tokens and a limit of 1,000. Its answer stops after 40. How many rows does each policy hold for it at the end, with blocks of 16?"}
+A slab holds 1,100 rows from the first step to the last. Of those, 140 are ever written. Blocks hold 9 blocks at the end, which is 144 rows: enough for 140 tokens, with 4 rows unfilled.
+:::
+
+::: {.callout-note collapse="true" title="Why does a gap between two slabs waste memory, while a free block between two used blocks does not?"}
+A slab must be one unbroken piece, so a hole is useful only to a request small enough to fit inside it. Blocks are all the same size and a sequence may own any set of them, so every free block is useful to every sequence.
+:::
+
+::: {.callout-note collapse="true" title="Ten users fork a prefix of 40 tokens, with blocks of 16. How many blocks are copied when each writes a first token?"}
+Ten, one each. Blocks 0 and 1 are full and are never written again, so they stay shared. The third block holds tokens 32 to 39 and has free rows, so every user's next token would land in it. Each takes a private copy first.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: paged allocation fits more sequences, so it can only make a server faster."}
+It also gives up the guarantee a slab provides. The server admits requests on what they use now, and when running sequences grow past what the pool can hold, one of them is evicted and its work is thrown away and redone. With too little headroom, a server can spend much of its time recomputing. Reading through a table also costs something on every step.
+:::
+
+## What to remember
+
+- A server cannot know the length of an answer in advance. Reserving a contiguous slab for the longest possible answer left {{< var c05.slab.data >}}% of the pool holding keys and values in this chapter's measurement.
+- Slabs waste memory in three ways: rows reserved for tokens still to come, rows reserved for tokens that never come, and free gaps that are the wrong size for anyone.
+- PagedAttention cuts the pool into fixed-size blocks and gives each sequence a block table. A block is handed out only when the previous one is full, any free block suits any sequence, and reading through the table gives exactly the same tokens.
+- Reference counts let sequences with a common prefix share its blocks, and copy-on-write lets them diverge by copying at most one block each.
+- A server finds shared prefixes itself, with hashes of whole blocks or with a radix tree that matches to the token, and forgets the least recently used entries when the cache is full.
+- The price is over-commitment, with the occasional eviction, an indirection on every read, and a block size that trades unfilled rows against table length.

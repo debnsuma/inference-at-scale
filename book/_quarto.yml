@@ -20,6 +20,7 @@ book:
     - 02-kv-cache.qmd
     - 03-measuring-inference.qmd
     - 04-batching.qmd
+    - 05-cache-memory.qmd
     - 06-smaller-cache.qmd
     - 07-scheduling.qmd
     - 08-speculative-decoding.qmd

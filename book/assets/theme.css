@@ -133,3 +133,6 @@ table td { border-top: 1px solid var(--grid); font-variant-numeric: tabular-nums
   table { display: block; overflow-x: auto; white-space: nowrap; }
   p > span.math.display, div.math.display { padding: 0.7rem 0.6rem; }
 }
+
+/* Code is shown letter for letter: no joined glyphs for ->, ++ or --. */
+code, pre, .ias-listing, .ias-term pre, .ias-cap { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
