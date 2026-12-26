@@ -1,0 +1,343 @@
+# Measuring inference {#sec-measure}
+
+::: lede
+Before a serving system can be made faster, someone has to say what "fast" means and find out what is holding it back. This chapter builds the small set of numbers that a serving system is judged by, and then follows one decode step down into the GPU to see where its milliseconds go. The answer is not the one most people expect, and it decides which improvements are worth making.
+:::
+
+## A fast model and an unhappy user
+
+Suppose a colleague reports that the model "runs at forty tokens per second", and in the same week the people using it complain that it feels slow. Both can be right. Forty tokens per second is what one request gets when it has the GPU to itself. It says nothing about how long a request waited for the GPU, nothing about the unlucky requests that waited ten times longer than most, and nothing about whether the GPU could have served sixty people in the time it served one.
+
+The measurements in @sec-intro and @sec-kv were all of that first kind: one request, alone, timed with care. This chapter adds the two things they leave out. The first is a vocabulary for many requests at once, so that "slow" becomes a number somebody can be held to. The second is a way of asking *why* a pass takes the time it does. A GPU has two quite different speed limits, and a pass through a model can also be held back by something that is not the GPU at all. Which of the three applies decides whether a given optimisation helps or does nothing.
+
+## The numbers of one request
+
+Start with a single request and follow it along a time axis.
+
+::: {#fig-c03-anatomy}
+{{< include _generated/fig_c03_anatomy.html >}}
+
+One request from arrival to last token. Each bracket is one of the numbers a serving system reports.
+:::
+
+Four numbers come out of this picture, and two of them are already familiar.
+
+- **Time to first token (TTFT)** runs from the moment the request arrives to the moment the first token appears. In @sec-intro it was simply the time of prefill, because the request never had to wait. On a busy server it is the wait in line *plus* prefill, and the wait is usually the larger part.
+- **Time per output token (TPOT)** is the gap between one token and the next: the time of one decode step. Two definitions are in use and they are not quite the same. TPOT is usually an average for a request: the time after the first token divided by the number of later tokens. **Inter-token latency** is each individual gap. A request whose text arrives in bursts with pauses between them can have a fine TPOT and a poor worst gap, so a careful report gives both.
+- **End-to-end latency** is the whole span, from arrival to the last token. It is what a program waiting for a complete answer experiences.
+- **Tokens per second** is a count of tokens divided by a time. For one request it is the speed at which its answer is written. Added up over every request a server is handling, it is the server's **throughput**, the number an operator cares about because it decides what each answer costs. Check which tokens a quoted throughput counts. *Output-token* throughput counts only what was written. *Total-token* throughput adds the prompt tokens that were read, and since prefill reads thousands of tokens a second, it can be many times larger for the same server on the same day.
+
+The rule from @sec-intro still ties them together, with one more term at the front:
+
+$$\text{end-to-end latency} = \text{wait} + \text{prefill} + (\text{output tokens} - 1) * \text{TPOT}$$
+
+The first script of this chapter begins by measuring these for {{< var c03.spark.requests >}} requests with prompts and answers of different lengths, each served alone. Here it is, with the rest of its output, which the next two sections read.
+
+{{< include _generated/out_c03_metrics.html >}}
+
+Look at Part 1 first. The first request had a prompt of {{< var c03.spark.first_prompt >}} tokens and an answer of {{< var c03.spark.first_answer >}}. Its first token took {{< var c03.spark.first_ttft >}} ms, each later one {{< var c03.spark.first_tpot >}} ms, and the whole answer {{< var c03.spark.first_e2e >}} seconds. Compare the TPOT of the six requests: it hardly changes from one to the next, as @sec-kv explained. The end-to-end latency changes a great deal, and almost all of that change comes from the length of the answer. Any statement about "the latency" of a server is a statement about a mixture of very different requests, and that is the reason the next idea is needed.
+
+Which of these numbers matters depends on the shape of the request, and requests come in four broad shapes.
+
+| Prompt | Answer | Typical use | The number that decides how it feels |
+|:---|:---|:---|:---|
+| Short | Short | Chat, classification | TTFT, which is mostly waiting in line |
+| Long | Short | Questions over documents, retrieval | TTFT, which is mostly prefill |
+| Short | Long | Writing, code generation | TPOT, and through it the end-to-end latency |
+| Long | Long | Summarising and rewriting, agents | Both, and the memory held throughout |
+
+A benchmark run on one of these shapes says little about the others, so a measurement is only as useful as its description of the workload.
+
+## Why the average hides what matters
+
+Imagine ten requests. Nine of them get their first token in 1 second, and one gets it in 11 seconds. The average is 2 seconds. Now ask who actually experienced 2 seconds. Nobody did. The average describes no one, and it hides the one fact an operator most needs to know, which is that somebody waited 11 seconds.
+
+The tool that does not hide it is the **percentile**. Sort all the measurements from fastest to slowest. The 50th percentile, written **p50** and also called the median, is the value in the middle: half of the requests were at least that fast. The **p99** is the value that 99 requests in every 100 did not exceed, so it describes the slowest 1 in 100. In code it is a sort and a lookup.
+
+{{< include _generated/code_c03_percentile.html >}}
+
+It can seem excessive to worry about 1 request in 100. It is not, because a person does not send one request. A conversation is twenty or thirty of them, and an agent that calls a model in a loop may send hundreds. If each request has a 1 in 100 chance of landing in the slow tail, the chance that a conversation of 30 requests hits it at least once is $1 - 0.99^{30}$, which is about 26%. A quarter of the users meet the "rare" slow request in every sitting. This is why a serving system is judged by its tail, and why promises about latency are written in the form "p99 of TTFT below 2 seconds", never "average below 2 seconds".
+
+Where does a slow tail come from, when every decode step takes the same time? From waiting. Part 2 of the script shows it. It takes the requests measured in Part 1 and lets them arrive at random moments, the way real requests do, at a server that handles one request at a time. A request that arrives while another is being served waits its turn. The times of prefill and decode are the measured ones. The waiting itself is plain arithmetic, so the script replays {{< var c03.spark.arrivals >}} arrivals in a moment, where a live test would need hours. This is the whole replay:
+
+{{< include _generated/code_c03_replay.html >}}
+
+Two choices in that experiment are worth naming, because both change the answer. The arrivals are **open-loop**: requests come when they come, whether or not the server has finished the earlier ones, which is how real users behave. The other kind of load generator is **closed-loop**: a fixed number of clients, each of which sends its next request only after the previous answer has arrived. A closed loop slows itself down whenever the server slows down, so it can never build the queue that real traffic builds, and it reports tails that are far too kind. And every timing is **warm**. The first passes through a freshly loaded model pay one-time costs (memory is allocated, libraries are loaded, kernels are chosen), so each script in this book runs a few passes before the clock starts and throws them away. A **cold** start is worth measuring too, but as its own number, since it is what the first user after a restart experiences.
+
+Served alone, a request takes {{< var c03.spark.service_s >}} seconds on average, so this server can finish at most {{< var c03.spark.capacity >}} requests per second. The "load" at the start of each line of Part 2 is the share of that capacity being used. Every line is the same stream of requests, only arriving closer together.
+
+::: {#fig-c03-tail}
+{{< include _generated/fig_c03_tail.html >}}
+
+The median and the 99th percentile of the time to first token, as the same server is made busier. Measured service times on the {{< var spark.name >}}, replayed through a first-come, first-served queue.
+:::
+
+At 20% load the median TTFT is {{< var c03.spark.load.l20.p50 >}} seconds: most requests find the server free and wait for nothing but their own prefill. The p99 at the same load is already {{< var c03.spark.load.l20.p99 >}} seconds. Those are the requests that happened to arrive just behind a long answer. Raise the load and both numbers grow, but they do not grow together. By 80% the median has reached {{< var c03.spark.load.l80.p50 >}} seconds and the p99 {{< var c03.spark.load.l80.p99 >}} seconds. A dashboard showing only the median looks healthy long after many users have started to wait.
+
+## Goodput: the throughput that counts
+
+The last number on each line of Part 2 joins latency and throughput into one. Suppose the service has promised that the first token arrives within {{< var c03.spark.target_s >}} seconds. A promise of this kind is called a **service level objective**, or SLO. A request that misses it has still used the GPU, and its tokens still count towards throughput, but from the user's side it was a failure. **Goodput** counts only the requests that kept the promise: requests per second that were served within the target.
+
+::: {#fig-c03-goodput}
+{{< include _generated/fig_c03_goodput.html >}}
+
+Requests arriving every second, and the part of them that received a first token within {{< var c03.spark.target_s >}} seconds. The gap between the lines is work the GPU did for requests that were already late.
+:::
+
+The dark line is what a throughput meter shows: the busier the server, the more requests and tokens per second it delivers, all the way up. The marigold line is goodput. It rises with the load at first, peaks near {{< var c03.spark.best_goodput_load >}} load at {{< var c03.spark.best_goodput >}} requests per second, and then *falls*, because beyond that point each extra request makes many others late. At {{< var c03.spark.load.l90.rate >}} requests per second arriving, only {{< var c03.spark.load.l90.on_time >}} are on time.
+
+This is the first form of the trade between latency and throughput, and it comes from nothing more than sharing. A GPU that is always busy is cheap for each token and makes people queue. A GPU that is mostly idle answers at once and wastes money. The useful operating point is the one with the highest goodput, well below full use.
+
+Everything so far treated the time of a pass as a given. The rest of the chapter opens that box, because this server had a second, much larger inefficiency inside it: it served one request at a time.
+
+## Two speed limits of a GPU
+
+Any calculation on a GPU needs two things to happen. Numbers have to be fetched from memory, and arithmetic has to be done on them. The two are done by different parts of the machine, and each has its own top speed.
+
+Picture a kitchen with one very fast cook and one assistant who fetches ingredients from a store room down the corridor. If the recipe is a stew that needs an hour of work on each basket of vegetables, the cook is the limit, and a faster assistant changes nothing. If the recipe is "rinse and plate", the cook finishes each basket in seconds and stands waiting for the next. Now the corridor is the limit. Which of the two holds the kitchen back depends on how much work the recipe does for each basket carried.
+
+For a GPU the two top speeds are these.
+
+- The **compute rate** is how many arithmetic operations it can perform each second. One operation is one multiplication or one addition of two numbers, and the customary unit is the **FLOP**, for floating-point operation.
+- The **memory bandwidth** is how many bytes each second it can move between its memory and the circuits that do the arithmetic.
+
+And the property of the "recipe" that decides between them is the **arithmetic intensity**: the number of operations performed for each byte moved.
+
+A tiny example shows how it works. Take a weight matrix of 1,000 by 1,000 numbers, each stored in 2 bytes, so 2 million bytes. Multiply one row of 1,000 numbers by it. Every weight is used once, in one multiplication and one addition: 2 million operations on 2 million bytes, an intensity of 1 operation per byte. Now multiply 64 rows by the same matrix in one go. The arithmetic is 64 times larger. The weights are the *same* 2 million bytes, and they need to be fetched once. The intensity is now 64. Nothing about the matrix changed. More work was done for each byte carried down the corridor.
+
+Putting the two limits together gives a simple rule for the best a machine can do:
+
+$$\text{operations per second} \le \min(\text{compute rate},\ \text{memory bandwidth} * \text{intensity})$$
+
+At low intensity the second term is the smaller one, and the work is **memory-bound**: bytes cannot arrive fast enough to keep the arithmetic busy. At high intensity the first term wins, and the work is **compute-bound**. Drawn as a graph, the limit climbs in a straight slope and then goes flat, like the outline of a roof, and for that reason it is called a **roofline**.
+
+The second script measures both limits of the machine it runs on, and then walks along its roofline. For bandwidth it copies 2 GB from one place in memory to another, which needs no arithmetic. For the compute rate it multiplies two large square matrices, which is almost nothing but arithmetic. Then it runs the experiment of the tiny example at full size: a stack of sixteen matrices, like the layers of a model, multiplied by `B` rows at a time.
+
+{{< include _generated/code_c03_one_pass.html >}}
+
+{{< include _generated/out_c03_limits.html >}}
+
+::: {#fig-c03-roofline}
+{{< include _generated/fig_c03_roofline.html >}}
+
+The roofline of the {{< var spark.name >}}, drawn from its two measured limits, and the seven measured passes. Both axes multiply by a constant at each step, so a straight slope means "in proportion".
+:::
+
+The {{< var spark.name >}} moves {{< var c03.spark.bandwidth >}} GB per second and performs {{< var c03.spark.compute >}} trillion operations per second, so its two limits meet at about {{< var c03.spark.ridge >}} operations per byte. Now read the times in the output. One row takes {{< var c03.spark.roof_b1_ms >}} ms. Sixty-four rows take {{< var c03.spark.roof_b64_ms >}} ms. That is sixty-four times the arithmetic in the same time, because for all of those passes the time is simply the time to read {{< var c03.spark.roof_gb >}} GB of weights, at {{< var c03.spark.roof_b1_gbs >}} GB per second. The cook was waiting. Only when the intensity passes the point where the limits meet does the time begin to grow with the number of rows, and from there the machine holds close to its compute rate.
+
+The two limits are themselves measurements, and they move by a few percent from one run to the next, which is why a point can sit a little above the line and why later scripts in this chapter print slightly different values for them. On this machine the GPU shares its memory with the processor, so anything else the machine is doing shows up in the bandwidth.
+
+Keep that flat stretch of times in mind. Everything useful in the rest of the chapter comes out of it.
+
+## Which limit a model runs into
+
+A pass through a language model is, to a good approximation, the experiment just run. Each token is multiplied by every weight matrix of the model, which costs two operations per weight: {{< var c03.spark.gflop_token >}} billion operations for each token of `{{< var model >}}`. And however many tokens the pass carries, the weights are read once: {{< var c03.spark.weights_gb >}} GB. So the intensity of a pass is, very nearly, the number of tokens it carries.
+
+That gives a prediction about the two workloads of @sec-intro. Prefill carries thousands of tokens in one pass, so it should sit on the flat, compute-bound part of the roof. A decode step carries one token, which puts it at the far left, where the arithmetic limit is irrelevant. The third script checks this on the real model: it times a decode step and prefills of several lengths, and expresses each as a share of the two limits.
+
+{{< include _generated/out_c03_regimes.html >}}
+
+::: {#fig-c03-regimes}
+{{< include _generated/fig_c03_regimes.html >}}
+
+How much of the machine's compute rate each kind of pass puts to use, on the {{< var spark.name >}}.
+:::
+
+The prediction holds at both ends. A prefill of {{< var c03.spark.prefill_tokens >}} tokens does its arithmetic at {{< var c03.spark.prefill_tflops >}} trillion operations per second, {{< var c03.spark.prefill_compute >}}% of the rate the machine reached on a bare matrix product. A pass through a model is not only matrix products. It also normalises, applies activation functions and scores attention, and none of those is as efficient, so a real model does not get to 100%. But the pass is plainly pressed against the arithmetic limit, and its time grows with every token added. Prefill is compute-bound: to make it faster one needs a faster GPU, more GPUs, or less arithmetic.
+
+These two shares have names. The share of the compute rate that a model's arithmetic achieves is its **model FLOPs utilisation**, or MFU. The share of the memory bandwidth that its bytes account for is its **model bandwidth utilisation**, or MBU. Prefill is a high-MFU workload. Now look at the decode step.
+
+It has an MFU of {{< var c03.spark.decode_compute >}}%. Nearly all of the arithmetic capacity of the GPU has nothing to do while a single user's token is being written. That is the "large engine idling" of @sec-intro, now with a number on it.
+
+What *is* the decode step waiting for, then? The last number on its line gives the first part of the answer. During a decode step on the {{< var spark.name >}} the weights stream past at {{< var c03.spark.decode_gbs >}} GB per second, an MBU of {{< var c03.spark.decode_memory >}}%. Memory traffic is a large part of the story on this machine. It is not all of it, and the same script on the {{< var a100.name >}} makes that plain. There a decode step takes {{< var c03.a100.decode_ms >}} ms with an MFU of {{< var c03.a100.decode_compute >}}% and an MBU of only {{< var c03.a100.decode_memory >}}%. That GPU is pressed against neither of its limits. Something outside the roofline picture is setting the pace.
+
+## Where one decode step goes
+
+To find it, the next script asks three questions about one decode step.
+
+The first uses a property of GPUs that the timing note in @sec-intro warned about: a call returns as soon as the work is *queued*. That warning can be turned into an instrument. Read the clock twice, once when Python gets control back and once when the GPU has really finished.
+
+{{< include _generated/code_c03_decode_step.html >}}
+
+If the second reading is much later than the first, the GPU was the slow party. If the two are almost equal, the GPU finished each piece of work as fast as Python could hand it over, and was waiting for Python.
+
+The second question is the most direct. The script builds a **twin** of the model: the same {{< var c03.spark.layers >}} layers, the same sequence of operations, the same code, but with every matrix shrunk until the whole model has about {{< var c03.spark.twin_factor >}} times fewer weights. The twin has almost no bytes to move and almost no arithmetic to do. Whatever time its decode step still takes is the cost of *asking* for a step, not of computing one.
+
+The third is a count. PyTorch's profiler lists every separate program that a step starts on the GPU.
+
+{{< include _generated/out_c03_overhead.html >}}
+
+::: {#fig-c03-floor}
+{{< include _generated/fig_c03_floor.html >}}
+
+Three timings of one decode step on the {{< var spark.name >}}. The marigold bar is a model with almost nothing in it.
+:::
+
+Python had handed over the whole step after {{< var c03.spark.queued_ms >}} ms, when the step was only {{< var c03.spark.queued_share >}}% done. For the rest of the time the GPU was working through what had been queued. On this machine the GPU is the slow party.
+
+It is not slow because of arithmetic, though, and the twin shows why. One decode step launches {{< var c03.spark.kernels >}} separate small programs on the GPU. Each is called a **kernel**: one for a matrix product, one for an addition, one for each piece of a normalisation, and so on through {{< var c03.spark.layers >}} layers. Every kernel costs a few microseconds to launch and to start, whatever the size of its data. The twin has the same {{< var c03.spark.kernels >}} kernels with next to no data, and its step takes {{< var c03.spark.twin_ms >}} ms: about {{< var c03.spark.us_per_kernel >}} microseconds for each kernel, and {{< var c03.spark.twin_share >}}% of the real step. This is the "bookkeeping of launching thousands of small operations" that @sec-intro mentioned in passing.
+
+The remainder is what separates the real model from its twin: {{< var c03.spark.weights_gb >}} GB of weights that have to stream past. To confirm it, a second script times every part of every layer separately. It attaches a pair of hooks to each part: one runs just before the part and one just after, and each waits for the GPU and reads the clock.
+
+{{< include _generated/code_c03_watch.html >}}
+
+{{< include _generated/out_c03_parts.html >}}
+
+::: {#fig-c03-parts}
+{{< include _generated/fig_c03_parts.html >}}
+
+The same step divided among the parts of the model, on the {{< var spark.name >}}. Timing each part separately adds a little waiting of its own, so the parts sum to more than the undisturbed step.
+:::
+
+The feed-forward blocks hold most of the model's weights, and they take the largest share of the step, {{< var c03.spark.ff_share >}}%. The output layer is a single matrix product, but its matrix has one row for each of the {{< var c03.spark.vocab >}} tokens of the vocabulary, and that one product takes {{< var c03.spark.head_share >}}%. On this machine the time of each part follows the bytes it has to read.
+
+So a decode step on the {{< var spark.name >}} is part fixed overhead and part memory traffic, and arithmetic hardly figures. The {{< var a100.name >}} gives a starker result.
+
+{{< include _generated/out_c03_overhead_a100.html >}}
+
+That GPU is faster than the Spark's on both limits, and its decode step is no faster at all. The output explains it. The twin, with nothing to compute, takes {{< var c03.a100.twin_ms >}} ms where the real step takes {{< var c03.a100.step_ms >}} ms. And Python regains control {{< var c03.a100.queued_share >}}% of the way through the step, which is to say at the moment the GPU finishes: the GPU completed each kernel as fast as Python could hand it over, and then waited for the next. The processor that runs Python in that server needs {{< var c03.a100.queued_ms >}} ms to launch the kernels that the Spark's processor launches in {{< var c03.spark.queued_ms >}} ms, and that alone sets the time of a token.
+
+The division among the parts changes to match. Attention, which is made of many small operations (projecting, normalising and rotating the query and key, extending the cache, scoring, blending, joining the heads), takes {{< var c03.a100.attention_share >}}% of the step on that machine, and the feed-forward blocks with all their weights take {{< var c03.a100.ff_share >}}%. A count of weights predicts memory traffic. A count of operations predicts overhead. Which of the two a profile follows tells you which limit is in force.
+
+| One decode step | {{< var spark.name >}} | {{< var a100.name >}} |
+|:---|---:|---:|
+| The whole step | {{< var c03.spark.step_ms >}} ms | {{< var c03.a100.step_ms >}} ms |
+| Python had queued it after | {{< var c03.spark.queued_ms >}} ms | {{< var c03.a100.queued_ms >}} ms |
+| The tiny twin (fixed overhead) | {{< var c03.spark.twin_ms >}} ms | {{< var c03.a100.twin_ms >}} ms |
+| Weights read, share of bandwidth | {{< var c03.spark.decode_memory >}}% | {{< var c03.a100.decode_memory >}}% |
+| Arithmetic, share of compute rate | {{< var c03.spark.decode_compute >}}% | {{< var c03.a100.decode_compute >}}% |
+| Feed-forward, share of the step | {{< var c03.spark.ff_share >}}% | {{< var c03.a100.ff_share >}}% |
+| Attention, share of the step | {{< var c03.spark.attention_share >}}% | {{< var c03.a100.attention_share >}}% |
+
+A single-sequence decode step therefore has three possible limits, not two: launch overhead, memory traffic and arithmetic. The one people think of first, the raw arithmetic power of the GPU, is the one that matters least. On one of these machines a GPU ten times faster would leave the time of a token unchanged.
+
+## Many sequences in one pass
+
+Each of the costs just found has the same shape: it is paid once for a step, whatever the step carries. The kernels are launched once. The weights are read once. That is the flat part of the roofline again, and it invites the obvious move. If a step costs the same with one token in it or with many, put many in it. Let several users' sequences go through the same pass, each receiving its own next token. The tensors simply gain a leading dimension, [B]{.dB}, the **batch**.
+
+@fig-c03-time-decode shows how the next script measures this, for [B]{.dB} from 1 to {{< var c03.spark.last_batch >}}.
+
+::: {#fig-c03-time-decode .column-page-right}
+{{< include _generated/panel_c03_time_decode.html >}}
+
+Timing one decode step that carries [B]{.dB} sequences.
+:::
+
+The function builds [B]{.dB} sequences (they hold the same text, which does not affect the timing), fills [B]{.dB} caches with one prefill as in @sec-kv, warms up, and then times a step that takes [B]{.dB} tokens in and gives [B]{.dB} tokens out. The step produced [B]{.dB} tokens, so the throughput is [B]{.dB} divided by the step time.
+
+{{< include _generated/out_c03_batch.html >}}
+
+::: {#fig-c03-batch}
+{{< include _generated/anim_c03_batch.html >}}
+
+A decode step as the batch grows from 1 to 64, measured on the {{< var spark.name >}}. The marigold squares are the tokens written by this one pass.
+:::
+
+With 64 sequences in the pass, the step takes {{< var c03.spark.b64_slower >}} times as long as with one, and it writes 64 tokens where it wrote one. Throughput goes from {{< var c03.spark.b1_tps >}} to {{< var c03.spark.b64_tps >}} tokens per second, a gain of {{< var c03.spark.b64_gain >}} times from the same GPU and the same model, and each user still receives about {{< var c03.spark.b64_each >}} tokens per second.
+
+::: {#fig-c03-tps}
+{{< include _generated/fig_c03_batch_tps.html >}}
+
+Tokens per second from one GPU, all sequences together, on the {{< var spark.name >}}.
+:::
+
+Two details of the output deserve a comment. The step for two sequences ({{< var c03.spark.b2_ms >}} ms) is no slower than the step for one ({{< var c03.spark.b1_ms >}} ms), and on this machine it is usually a little faster. The work did not shrink. A product of a matrix with a single row is handed to a different library routine than a product with several rows, and here the single-row routine is the slower of the two. And beyond 64 the step time does start to climb: at {{< var c03.spark.last_batch >}} sequences a step takes {{< var c03.spark.last_ms >}} ms, {{< var c03.spark.last_slower >}} times the step for one. The batch is no longer free. The next section works out what it is paying for.
+
+The one-at-a-time server of the queueing experiment was leaving almost all of this on the table. On the {{< var a100.name >}}, where the step is almost all overhead, the result is more extreme still: at {{< var c03.a100.last_batch >}} sequences a step takes {{< var c03.a100.last_slower >}} times as long as for one, and the GPU delivers {{< var c03.a100.last_tps >}} tokens per second.
+
+## A prediction on the back of an envelope
+
+A measurement is more convincing when it could have been predicted, and the pieces of a prediction are all on the table.
+
+Every kernel of the step first pays its fixed cost, and that sum is the overhead: the step time of the tiny twin. Then the kernels work on their data. While they do, bytes arrive from memory and arithmetic is performed on them at the same time, so of those two only the slower one counts, exactly as on the roofline:
+
+$$\text{step time} \approx \text{overhead} + \max\left(\frac{\text{bytes moved}}{\text{bandwidth}},\ \frac{\dB * \text{operations}}{\text{compute rate}}\right)$$
+
+The operations are those of one token, two for each weight, and there are [B]{.dB} tokens in the pass. The bytes moved are the weights plus the keys and values of the [B]{.dB} caches. The caches are counted three times, because the cache used in these scripts grows by copying: on every step the stored keys and values are read, written into a tensor one row longer, and then read again by attention. Bandwidth and compute rate are the two limits of the machine. The script measures every one of these inputs on its own before it times a single batch, and none of them is adjusted to make the batch measurements fit.
+
+{{< include _generated/code_c03_predict.html >}}
+
+{{< include _generated/out_c03_envelope.html >}}
+
+::: {#fig-c03-batch-time}
+{{< include _generated/fig_c03_batch_time.html >}}
+
+The time of one decode step, measured and predicted, on the {{< var spark.name >}}.
+:::
+
+Read the first line with the formula beside it. For one sequence the overhead is {{< var c03.spark.pred_b1_overhead >}} ms and moving the bytes takes {{< var c03.spark.pred_b1_memory >}} ms. The arithmetic would need {{< var c03.spark.pred_b1_compute >}} ms, and since it is done while the bytes arrive it adds nothing. The envelope says {{< var c03.spark.pred_b1_ms >}} ms. The clock said {{< var c03.spark.pred_b1_measured >}} ms. Down the whole list the measured step is between {{< var c03.spark.pred_min_ratio >}} and {{< var c03.spark.pred_max_ratio >}} times the predicted one, from a formula with no adjustable constant in it.
+
+The output is also a statement about *why* the step time climbs with the batch. The compute term is only {{< var c03.spark.pred_b64_compute >}} ms at 64 sequences and {{< var c03.spark.pred_last_compute >}} ms at {{< var c03.spark.last_batch >}}: the arithmetic of a few hundred tokens is still well inside what the GPU can do. The term that grows is memory, from {{< var c03.spark.pred_b1_memory >}} ms for one sequence to {{< var c03.spark.pred_last_memory >}} ms for {{< var c03.spark.last_batch >}}, and the weights have not changed. The growth is the caches. Every sequence has a cache of its own, and every one of them is moved on every step. With contexts longer than the 64 tokens used here the cache traffic overtakes the weights at much smaller batches, which is one more reason the KV cache of @sec-kv sits at the centre of serving.
+
+The envelope is not exact, and two of its simplifications account for most of what is left. It adds the overhead to the data time as if the two could never overlap, where in reality Python goes on launching kernels while the GPU is still busy with earlier ones. That pushes the prediction a little high. And it knows nothing about the slower routine for a single row, which pushes the prediction for one sequence the other way.
+
+## Latency against throughput
+
+Put the two axes that matter on one chart: what each user feels against what the GPU delivers.
+
+::: {#fig-c03-curve}
+{{< include _generated/fig_c03_curve.html >}}
+
+Each point is a batch size. Moving right, the GPU delivers more. Moving up, every user waits longer between tokens. Measured on the {{< var spark.name >}}.
+:::
+
+From one sequence to 64 the output of the GPU grows {{< var c03.spark.b64_gain >}} times while the gap between a user's tokens goes from {{< var c03.spark.b1_ms >}} ms to {{< var c03.spark.b64_ms >}} ms. On this stretch throughput is nearly free, which is why every serving system batches before it does anything else.
+
+Then the line turns upward. At {{< var c03.spark.last_batch >}} sequences the GPU delivers {{< var c03.spark.last_tps >}} tokens per second, {{< var c03.spark.last_gain >}} times what it gave one user, but each user now receives {{< var c03.spark.last_each >}} tokens per second where a lone user received {{< var c03.spark.b1_tps >}}. More throughput is being bought with everyone's latency.
+
+Three things can end the free stretch. The first is memory traffic from the caches, which is what the envelope found at work here. The second is arithmetic: once a pass carries more operations per byte than the point where the two limits of the machine meet, it is compute-bound, its time grows in proportion to the batch, and tokens per second stop rising. The third arrives first on many real systems: [B]{.dB} sequences need room for [B]{.dB} caches, and @sec-kv showed how quickly those fill a GPU.
+
+Throughput is also what turns into money, by one division. A GPU costs the same for every hour it runs, so
+
+$$\text{cost per million tokens} = \frac{\text{price of a GPU hour}}{\text{tokens per second} * 3600} * 1{,}000{,}000$$
+
+Take a GPU hour at {{< var c03.price >}} dollars, a round figure chosen for the arithmetic and not a quotation. Serving one sequence at a time, at {{< var c03.spark.b1_tps >}} tokens per second, a million output tokens cost {{< var c03.spark.cost_b1 >}} dollars. At 64 sequences they cost {{< var c03.spark.cost_b64 >}} dollars, and at {{< var c03.spark.last_batch >}} they cost {{< var c03.spark.cost_last >}}. Nothing about the hardware or the model changed between those prices. This is why the batch size is the first thing an operator reaches for, and why goodput, not raw throughput, belongs in the denominator when a latency target has been promised.
+
+So the trade between latency and throughput has two layers. Inside one step, a larger batch buys throughput at a small and then a growing cost in time per token. Around the steps, a server run closer to full buys throughput at a steeply growing cost in waiting. A serving system chooses a point on both curves, and the target it has promised decides where.
+
+## From each limit to what addresses it
+
+The measurements of this chapter sort the techniques of inference into families, by the limit each one pushes against.
+
+::: {#fig-c03-map}
+{{< include _generated/fig_c03_map.html >}}
+
+Five limits, and the kind of technique that moves each one.
+:::
+
+- **The fixed cost of a step** is addressed by getting more out of each launch: batching spreads one set of launches over many tokens, and compiled graphs or a serving engine written in a compiled language remove launches and the Python between them.
+- **Reading the weights** is addressed by moving fewer bytes for each token. Quantisation stores a weight in 8 or 4 bits where this chapter used 16, a smaller model has fewer weights, and batching or methods that produce several tokens from one pass share one reading among more tokens.
+- **The arithmetic**, which limits prefill and very large batches, is addressed by doing less of it (reusing the cache of a prompt prefix seen before, faster attention kernels) or by dividing it among several GPUs.
+- **Memory for the caches** limits the batch long before the time of a step does, as @sec-kv showed. It is addressed by storing fewer keys and values, in fewer bits, in small pages so that none is wasted.
+- **Waiting in line** produces the tail. It is addressed by scheduling: requests join and leave a running batch at every step, work that would make everyone late is refused or delayed, and replicas are added under sustained load.
+
+Read from right to left, the list is a warning. A technique helps only when the limit it addresses is the one in force. Quantising the weights of a model whose decode step is all launch overhead buys memory and no speed. A faster GPU does nothing for a step that is waiting for Python. Measure first, and the choice of technique mostly makes itself.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A server reports a mean TTFT of 0.4 seconds and users still complain. What would you ask for?"}
+The percentiles, above all the p99. A mean can sit comfortably low while 1 request in 100 waits many seconds, and a user who sends dozens of requests meets that slow one regularly. Ask also what target the service has promised, and what share of requests met it.
+:::
+
+::: {.callout-note collapse="true" title="A matrix of 4 million 16-bit weights is multiplied by 32 rows at once. What is the arithmetic intensity?"}
+The work is 2 operations for each weight for each row: 2 * 4 million * 32 = 256 million operations. The weights occupy 4 million * 2 = 8 million bytes and are read once. That is 32 operations per byte: the intensity equals the number of rows.
+:::
+
+::: {.callout-note collapse="true" title="Why does a decode step for 64 sequences take about as long as a decode step for one?"}
+Because the costs that dominate a decode step are paid once for the step and not once for each sequence. The kernels are launched once and the weights are read once. What grows with the batch is the arithmetic, which at these sizes is far below what the GPU can do, and the traffic of the caches, which is still small next to the weights when contexts are short.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: decoding is slow because the GPU cannot multiply matrices fast enough, so a GPU with twice the compute rate would write tokens twice as fast."}
+A single-sequence decode step uses a small fraction of the compute rate. Its time is set by the fixed overhead of launching kernels and by reading the weights from memory. Doubling the compute rate changes neither. It would help prefill, and decoding at very large batch sizes, which are the compute-bound cases.
+:::
+
+## What to remember
+
+- A serving system is judged by TTFT, TPOT, end-to-end latency and throughput, reported as percentiles. The tail matters because every user sends many requests.
+- Goodput counts only the requests served within the promised time. It peaks well below full load, and a throughput meter cannot show that.
+- A GPU has two limits, a compute rate and a memory bandwidth. Arithmetic intensity, the operations done for each byte moved, decides which one applies.
+- Prefill is compute-bound. A decode step for one sequence is bound by reading the weights and by the fixed overhead of thousands of kernel launches, and uses almost none of the GPU's arithmetic.
+- Because those costs are paid once for a step, decoding many sequences in one pass multiplies throughput at little cost in time per token, until cache traffic, arithmetic or memory runs out.
+- Find the limit that is in force before choosing a technique. An optimisation aimed at a limit that is not binding does nothing.

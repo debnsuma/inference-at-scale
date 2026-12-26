@@ -1,0 +1,266 @@
+# A smaller cache for every token {#sec-smaller}
+
+::: lede
+Every token a model reads leaves a row behind in the KV cache, and the size of that row decides how many people one GPU can serve. This chapter makes the row smaller in two ways: fewer keys and values, and fewer bits for each number. Both are measured on a real model, including the point where the cheap version quietly stops working.
+:::
+
+## The bill, one factor at a time
+
+@sec-kv ended with a table of how many conversations fit on a machine. The weights took a few gigabytes, once. Everything else went to caches, one for every conversation in progress, each growing by {{< var mem.per_token_kb >}} KB with every token. At 32,768 tokens of context, the {{< var spark.name >}} had room for {{< var spark.cap.u32768 >}} users.
+
+If the row a token leaves behind were half the size, twice as many users would fit, with no other change to the system. Here is the formula for that row again, with the numbers of `{{< var model >}}` in it:
+
+$$\text{cache bytes} = 2 * \dL * \dHkv * \dd * \dS * \text{bytes per value}$$
+
+::: {#fig-c06-levers}
+{{< include _generated/fig_c06_levers.html >}}
+
+The cache formula of @sec-kv. The two marigold factors are the ones this chapter reduces.
+:::
+
+Go through the factors and ask which can move. The 2 is fixed: attention needs a key and a value. The layers [L]{.dL} and the head width [d]{.dd} belong to the model, and the tokens [S]{.dS} to the conversation. That leaves two factors that can shrink while the model's depth and the conversation stay as they are: the number of key and value heads $\dHkv$, and the bytes used to store each number. The first is decided when a model is designed. The second can be decided by whoever serves it.
+
+## Do eight heads need eight sets of keys?
+
+Recall from @sec-kv that attention is split into [H]{.dH} heads, each with its own queries, keys and values. In the library picture of that chapter, every token wears a label (its key) and carries some content (its value), and a reader arrives with a question (a query). With [H]{.dH} heads there are [H]{.dH} separate libraries: every token is catalogued [H]{.dH} times.
+
+Queries are used once and thrown away. Labels and contents are kept for as long as the conversation lasts. So the cost of [H]{.dH} separate libraries falls entirely on the cache.
+
+That suggests a different design. Keep all [H]{.dH} readers, each with its own question, but let several of them visit the same library. A token is then catalogued fewer times, while the model can still ask [H]{.dH} different questions about it. The possibilities have three names:
+
+- **Multi-head attention** is the original arrangement. Every query head has a key and value head of its own, so $\dHkv$ equals [H]{.dH}.
+- **Multi-query attention** is the other extreme. All the query heads read one shared key and value head, so $\dHkv$ is 1.
+- **Grouped-query attention** sits between them. The query heads are divided into groups of equal size $g$, and each group shares one key and value head, so $\dHkv$ is [H]{.dH} divided by $g$.
+
+::: {#fig-c06-share}
+{{< include _generated/anim_c06_share.html >}}
+
+Eight query heads reading eight, four, two and then one key and value head. The marigold boxes are what is stored for every token. The bar at the bottom is the stored row, drawn to scale.
+:::
+
+Take a tiny case. A layer has 8 query heads of width 8. With multi-head attention a token leaves behind 8 keys and 8 values of 8 numbers each: 128 numbers. Group the query heads in fours and 2 keys and 2 values are left: 32 numbers. With a single shared head it is 16. The cache shrinks by exactly the factor by which the heads are shared.
+
+What is given up is variety. Two query heads that share a key and value head can still ask different questions, and so attend to different tokens, but they judge every token by the same label and receive the same content from it. Whether a model can afford that is settled during training, by comparing models built each way, and the grouped form with a few shared heads is the one most current models have settled on. For someone serving a model this is also the limit of the technique: the number of key and value heads is built into the weights and cannot be changed afterwards.
+
+## Grouped attention in code
+
+The change to the code of @sec-kv is small. The file `gqa.py` is the little transformer of that chapter with one new setting, `kv_heads`. @fig-c06-grouped shows one pass through its attention layer.
+
+::: {#fig-c06-grouped .column-page-right}
+{{< include _generated/panel_c06_grouped.html >}}
+
+Grouped-query attention with a KV cache. Only the shapes of the keys and values differ from the attention of @sec-kv.
+:::
+
+1. **Project.** The query projection still produces [H]{.dH} heads. The key and value projections are narrower and produce only $\dHkv$. In the shape comments, $g$ is the number of query heads in a group.
+2. **Append to the cache.** The cache holds what the key and value projections produced, so it has $\dHkv$ heads. This is the whole saving.
+3. **Group the query heads.** The $g$ query heads of a group are placed side by side, and the keys and values get an extra axis of length 1. Nothing is copied: an axis of length 1 stretches to match its partner, so all $g$ query heads read the same stored tensor.
+4. **Score, mask and blend.** Ordinary attention arithmetic. Each query head gets its own weights and its own blended value.
+5. **Join.** There are [H]{.dH} outputs, as before, and the rest of the model cannot tell that anything was shared.
+
+The first script builds the same small model four times, always with {{< var c06.tiny.heads >}} query heads, and with 8, 4, 2 and then 1 key and value heads. Each time it measures the cache after {{< var c06.tiny.tokens >}} tokens, compares it with the formula, and checks that generating with the cache gives the same tokens as generating without it.
+
+{{< include _generated/out_c06_shared_heads.html >}}
+
+::: {#fig-c06-tiny-cache}
+{{< include _generated/fig_c06_tiny_cache.html >}}
+
+The measured cache of the small model. Halving the key and value heads halves the cache.
+:::
+
+Read the shape of `K` first. Its second number is $\dHkv$, and it is the only thing that changes from line to line. The cache follows it down from {{< var c06.tiny.kb8 >}} KB to {{< var c06.tiny.kb1 >}} KB, a factor of {{< var c06.tiny.ratio >}}, and matches the formula on every line. The key and value projection matrices shrink too, a second and smaller saving.
+
+The last two lines answer a question a careful reader should ask: is the grouped code really the same attention, or a new operation that resembles it? With $\dHkv$ equal to [H]{.dH} there is nothing left to share, and the largest difference from a plain multi-head implementation is {{< var c06.tiny.gap_full >}}. The second check says more. With 2 key and value heads, the grouped layer gives the same output as plain multi-head attention in which each key and value projection has been copied four times. So grouped-query attention is ordinary attention with a constraint: some heads must have identical key and value weights. Identical weights give identical keys and values, which need to be stored only once. Both checks also run as automated tests.
+
+## What the real model does
+
+`{{< var model >}}` is a grouped-query model. Its configuration says so, but a configuration is a claim, and the weights and the cache are the evidence. The next script collects three pieces of it.
+
+{{< include _generated/out_c06_real_heads.html >}}
+
+The query projection has {{< var c06.real.q_out >}} outputs, which is {{< var c06.real.heads >}} heads of width {{< var c06.real.head_dim >}}. The key and value projections have {{< var c06.real.k_out >}}, room for only {{< var c06.real.kv_heads >}} heads, and one layer's keys in the cache have {{< var c06.real.kv_heads >}} in the position of the heads. After {{< var c06.real.tokens >}} tokens the cache measures {{< var c06.real.mb >}} MB. With a key and value head for every query head it would be {{< var c06.real.unshared_mb >}} MB.
+
+The third piece is an experiment, because shapes cannot say *which* query heads read which key and value head. The script erases the stored values of one key and value head in one layer, decodes one token, and records which of the {{< var c06.real.heads >}} query heads produced a different output.
+
+{{< include _generated/code_c06_wipe.html >}}
+
+Erasing key and value head 0 disturbs query heads 0 and 1 and no others. Erasing head 1 disturbs query heads 2 and 3, and so on to the end: each key and value head is read by {{< var c06.real.group >}} neighbouring query heads.
+
+So the first factor has already been reduced for us. The {{< var mem.per_token_kb >}} KB per token of @sec-kv is the price *after* sharing. Anything more must come from the last factor of the formula.
+
+## Fewer bits for every number
+
+The model computes its keys and values as 16-bit floating-point numbers, 2 bytes each. Attention may not need that much detail about a label. If each number could be stored in 8 bits the cache would halve again, and in 4 bits it would be a quarter.
+
+Storing a number in fewer bits than it was computed in is called **quantisation**. The simplest kind works like a ruler. Pick a spacing, the **step**, and replace every number by the nearest mark. What is stored is the *count* of steps, a small whole number, and the step is stored once for the whole vector. With a sign, the counts run from $-q_{max}$ to $q_{max}$, where $q_{max}$ is 127 for 8 bits and 7 for 4 bits. So that the largest entry still fits on the ruler, the step is that entry's magnitude divided by $q_{max}$.
+
+A worked example with 4 bits. Take the vector $(0.9,\ {-0.3},\ 0.1,\ 0.5)$. Its largest magnitude is 0.9, so the step is $0.9 / 7$, about 0.129. Dividing by the step and rounding gives the counts $(7,\ {-2},\ 1,\ 4)$. Reading back multiplies the counts by the step: $(0.90,\ {-0.26},\ 0.13,\ 0.51)$. Every entry has moved by at most half a step.
+
+In code, writing and reading are two short functions.
+
+{{< include _generated/code_c06_quantise.html >}}
+
+{{< include _generated/code_c06_dequantise.html >}}
+
+Every key and every value vector gets a step of its own, kept as a 16-bit float. Those 2 bytes per vector are why the savings measured below fall a little short of a half and a quarter. The 4-bit counts are packed two to a byte, so the bytes reported are bytes really occupied.
+
+## Why the simple version fails
+
+The ruler has a weakness that the worked example hides. Change the first entry from 0.9 to 90. The step becomes $90 / 7$, about 12.9, and the counts are $(7,\ 0,\ 0,\ 0)$. One large entry has stretched the ruler so far that every other entry falls short of the first mark. The vector that comes back is $(90,\ 0,\ 0,\ 0)$: the giant is perfect and everything else is gone.
+
+Whether this matters depends on which of the two vectors real keys and values resemble. The next script compares, for every vector of a {{< var c06.out.tokens >}}-token cache, the largest entry with a typical one (the median magnitude), and works out how much of the vector's energy, the sum of its squared entries, sits in its two largest entries.
+
+{{< include _generated/out_c06_outliers.html >}}
+
+::: {#fig-c06-outliers}
+{{< include _generated/fig_c06_outliers.html >}}
+
+How far the largest entry of a vector stands above its typical entry, averaged over each layer of `{{< var model >}}`. Values are even. Keys are not.
+:::
+
+The values are well behaved: averaged over the layers, their largest entry is about {{< var c06.out.v_peak >}} times the typical one. The keys are another matter. Their largest entry is {{< var c06.out.k_peak >}} times the typical one on average, and in the first layer {{< var c06.out.k0_peak >}} times, with {{< var c06.out.k0_top2 >}}% of the vector's energy in two of its {{< var c06.out.d >}} entries. The same few positions are large in key after key. These are the **outlier channels**, and they make real keys look like the second vector of the worked example.
+
+The bottom of the output shows the consequence for one real key from the first layer. Its two largest entries have magnitudes {{< var c06.out.largest >}} and {{< var c06.out.second >}}, and its median magnitude is {{< var c06.out.median >}}. At 4 bits the step is {{< var c06.out.step4 >}}, so {{< var c06.out.zeros4 >}} of the {{< var c06.out.d >}} entries are stored as zero. Even at 8 bits the step, {{< var c06.out.step8 >}}, is larger than the typical entry, and {{< var c06.out.zeros8 >}} entries are stored as zero. The bits are being spent on a ruler that is almost entirely empty.
+
+## Spreading the energy with a rotation
+
+The trouble is not that the key is long. It is that its length is concentrated in two entries. Spread the same length evenly over all {{< var c06.out.d >}} entries and the ruler would be used along its whole length.
+
+A **rotation** does that. In two dimensions, turn the vector $(10,\ 0)$ by 45 degrees and it becomes $(7.1,\ 7.1)$: the same arrow seen from a different angle, its length shared between both entries. In {{< var c06.out.d >}} dimensions a rotation is a multiplication by an **orthogonal matrix** $R$, a square matrix whose transpose undoes it, so that $R * R^\top$ is the identity. A randomly chosen one turns a vector that points along one or two axes into one that points along none in particular.
+
+Two properties make this safe. First, a rotation loses nothing: multiply by $R^\top$ and the original vector is back. Second, it does not change the dot product of two vectors that are both rotated,
+
+$$(q * R) * (k * R)^\top = q * R * R^\top * k^\top = q * k^\top$$
+
+and the dot product of a query with a key is the only thing attention asks of a key. The last line of the output above confirms it on two real keys: their dot product is {{< var c06.out.dot >}} before the rotation and {{< var c06.out.dot_rotated >}} after it. The matrix is drawn once, from a fixed seed, and shared by every token, head and layer, so it costs nothing per token.
+
+{{< include _generated/code_c06_rotation.html >}}
+
+The recipe is then: rotate, quantise, store. To read, dequantise and rotate back. @fig-c06-rotate follows the same real key through both routes.
+
+::: {#fig-c06-rotate}
+{{< include _generated/anim_c06_rotate.html >}}
+
+One real key of {{< var c06.out.d >}} entries, quantised to 4 bits directly and then after a rotation. Dark bars are exact numbers, marigold bars are what is stored, and the dashed lines are the levels of the ruler.
+:::
+
+After the rotation the largest entry is only {{< var c06.out.peak4r >}} times the typical one. The step shrinks from {{< var c06.out.step4 >}} to {{< var c06.out.step4r >}}, and the entries stored as zero fall from {{< var c06.out.zeros4 >}} to {{< var c06.out.zeros4r >}}.
+
+Now be a little suspicious of the errors in the output. Without the rotation the restored key was off by {{< var c06.out.err4 >}}% of its length, and with it by {{< var c06.out.err4r >}}%. The first figure sounds far too good for a format that erased almost every entry. It is small because nearly all the *length* of this key is in its two giants, which were kept. The small entries are where one token's key differs from another's, and an error measured against the whole length says little about them. The last two frames show what the rotation did for them. It spread the energy of the giants over all the entries, and the step is still set by that energy, so after rotating back each small entry carries an error of about its own size. "Small entries erased" has become "small entries blurred". Whether attention can live with that is a question only the model can answer.
+
+## What breaks, measured
+
+Now the full mechanism on the real model. A store holds the cache in compact form. Rows the model writes are quantised into it, and when the model is about to read, the store hands back ordinary floats.
+
+{{< include _generated/code_c06_write_read.html >}}
+
+The first measurement fills a cache with a passage of {{< var c06.q.spark.cache_tokens >}} tokens and puts it through each storage format. It reports the error of the stored keys and values relative to their length. Then it decodes one more token on top of the stored cache and compares the attention weights of every head in every layer with those from the original cache, reporting the share of attention weight that ended up on different tokens.
+
+{{< include _generated/code_c06_attention_with.html >}}
+
+{{< include _generated/out_c06_quantise.html >}}
+
+::: {#fig-c06-attention}
+{{< include _generated/fig_c06_attention.html >}}
+
+How much attention weight landed on different tokens than with the original 16-bit cache. Lower is better.
+:::
+
+Start with the row "16-bit, rotated". Nothing is quantised there. The rows are rotated, kept as 16-bit floats and rotated back, which disturbs only their last digits. Yet {{< var c06.q.spark.b16r.moved >}}% of the attention moved. That row is the yardstick: it shows how much the measure shifts when almost nothing has been done.
+
+The plain 8-bit cache is about half the size ({{< var c06.q.spark.b8.kb >}} KB per token against {{< var c06.q.spark.kb16 >}} KB) and moves {{< var c06.q.spark.b8.moved >}}% of the attention, or {{< var c06.q.spark.b8r.moved >}}% with the rotation. The plain 4-bit cache is the failure the last two sections predicted: {{< var c06.q.spark.b4.moved >}}% of the attention has gone to different tokens. The rotation cuts the key error from {{< var c06.q.spark.b4.key_err >}}% to {{< var c06.q.spark.b4r.key_err >}}%, but {{< var c06.q.spark.b4r.moved >}}% of the attention is still misplaced. The blur matters.
+
+The final row holds the most useful observation of the chapter. With the rotation, 4-bit keys and 4-bit values are off by the same amount, about {{< var c06.q.spark.b4r.value_err >}}%. Yet the row that keeps the *values* at 4 bits and gives the keys 8 disturbs the attention about as little as 8 bits everywhere. A layer's attention weights depend on its keys and not on its values, and an error in a key passes through the softmax, which can turn a small shift in a score into a large shift in a weight. The keys are the fragile half, and the half to spend bits on.
+
+What a user sees is text, so the second measurement generates it. The decode loop of @sec-kv needs two extra lines, one on each side of the call to the model.
+
+{{< include _generated/code_c06_decode.html >}}
+
+The script generates {{< var c06.q.spark.tokens >}} tokens for each of {{< var c06.q.spark.prompts >}} prompts with the 16-bit cache, then repeats each run on every storage format. The repeat is fed the 16-bit text, and the script records the token the model *would* have chosen at each step. That gives two numbers: how many tokens pass before the text first differs, and what share of all the choices agree.
+
+{{< include _generated/out_c06_generate.html >}}
+
+::: {#fig-c06-choices}
+{{< include _generated/fig_c06_choices.html >}}
+
+Next-token choices that agree with the 16-bit run when the same text is fed in.
+:::
+
+The yardstick row matters even more here. With nothing quantised, the three texts stayed identical for {{< var c06.q.spark.b16r.until >}} of {{< var c06.q.spark.tokens >}} tokens, and {{< var c06.q.spark.b16r.kept >}}% of the choices agreed. Greedy decoding takes the top-scoring token however slim its lead. Now and then two candidates are nearly tied, the smallest disturbance tips the choice, and from there the two texts go their separate ways. "The same text, token for token" is a test that no lossy format passes for long. The share of choices kept is the fairer measure.
+
+By that measure the 8-bit cache keeps {{< var c06.q.spark.b8.kept >}}% of the choices and the rotated one {{< var c06.q.spark.b8r.kept >}}%, a small step down from the yardstick. The plain 4-bit cache keeps {{< var c06.q.spark.b4.kept >}}%, and its texts leave the original after {{< var c06.q.spark.b4.until >}} tokens. It is not a slightly worse cache. It is a broken one. The rotation brings it back to {{< var c06.q.spark.b4r.kept >}}%, a large repair that still leaves a model nobody would serve. Keys at 8 bits with values at 4 keep {{< var c06.q.spark.k8v4.kept >}}%, close to 8 bits everywhere, in {{< var c06.q.spark.k8v4.kb >}} KB per token.
+
+Two limits should be stated. Agreement with the 16-bit text is not the same as quality: a different token at a near tie is often an equally good one, and three prompts are a small sample. And the rotation spreads the giant entries without removing them, which is why it is enough at 8 bits and not at 4.
+
+## What each saving buys in users
+
+@sec-kv divided the memory left beside the weights by the cache of one user. The next script does the same division for each storage format, with the bytes per token measured on a real cache of {{< var c06.cap.spark.tokens >}} tokens. One format cannot be measured, because no weights exist for it: the same model with a key and value head for every query head. Its row is the measured cache scaled by {{< var c06.real.group >}}.
+
+{{< include _generated/out_c06_capacity.html >}}
+
+::: {#fig-c06-users}
+{{< include _generated/fig_c06_users.html >}}
+
+Conversations of 4,096 tokens that fit in memory at once on the {{< var spark.name >}}, for each cache format.
+:::
+
+| Cache format | Per token | {{< var spark.name >}} | {{< var a100.name >}} |
+|:---|---:|---:|---:|
+| 16-bit, a K and V head per query head | {{< var c06.cap.spark.unshared.kb >}} KB | {{< var c06.cap.spark.unshared.u4096 >}} | {{< var c06.cap.a100.unshared.u4096 >}} |
+| 16-bit, shared heads (the model as it is) | {{< var c06.cap.spark.shared.kb >}} KB | {{< var c06.cap.spark.shared.u4096 >}} | {{< var c06.cap.a100.shared.u4096 >}} |
+| 8-bit | {{< var c06.cap.spark.b8.kb >}} KB | {{< var c06.cap.spark.b8.u4096 >}} | {{< var c06.cap.a100.b8.u4096 >}} |
+| keys 8-bit, values 4-bit | {{< var c06.cap.spark.k8v4.kb >}} KB | {{< var c06.cap.spark.k8v4.u4096 >}} | {{< var c06.cap.a100.k8v4.u4096 >}} |
+| 4-bit | {{< var c06.cap.spark.b4.kb >}} KB | {{< var c06.cap.spark.b4.u4096 >}} | {{< var c06.cap.a100.b4.u4096 >}} |
+
+: Users that fit at 4,096 tokens of context each, on both machines.
+
+The second row is the table of @sec-kv again. The row above it shows what sharing heads had already bought: without it, half as many users would fit. Each row below is a choice open to whoever runs the model. An 8-bit cache is {{< var c06.cap.spark.b8.smaller >}} times smaller, not quite 2 because of the step stored with every vector. Keys at 8 bits with values at 4 make it {{< var c06.cap.spark.k8v4.smaller >}} times smaller, and together with shared heads that fits {{< var c06.cap.spark.gain_all >}} times as many conversations as multi-head attention at 16 bits. The 4-bit row is there for completeness: its users would be reading the output of a damaged model.
+
+The savings are not free. Before every decode step, this store turns the whole cache back into floats. For {{< var c06.cap.spark.tokens >}} tokens that takes {{< var c06.cap.spark.b8.read_ms >}} ms at 8 bits, beside a decode step of {{< var c06.cap.spark.decode_ms >}} ms, and it grows with the context. It also rebuilds a full-size copy for the sequence being decoded, so the saving applies to conversations waiting for their turn and not to the one being computed. An engine built around a compact cache would expand rows inside its attention code as it reads them. The other cost is the one already measured: a few percent of the model's choices.
+
+## Models that do not keep a row per token
+
+Both savings so far shrink the row a token leaves behind. A more radical design leaves no row at all in most layers. Attention keeps every earlier token available, which is why its memory grows with the context. A **recurrent** layer keeps a **state** of fixed size instead, and folds each new token into it. The price is that the state is a summary: a token cannot be looked up again exactly, as a key in a cache can. Some recent models mix the two, with recurrent layers for most of the depth and an attention layer every so often for exact recall.
+
+`{{< var c06.hyb.model >}}` is a small model of this kind. The claim can be checked, first from its published configuration and then by weighing what it keeps between steps.
+
+{{< include _generated/out_c06_recurrent.html >}}
+
+::: {#fig-c06-hybrid}
+{{< include _generated/fig_c06_hybrid.html >}}
+
+The {{< var c06.hyb.layers >}} layers of `{{< var c06.hyb.model >}}`. Only the marigold layers keep a row per token.
+:::
+
+Of its {{< var c06.hyb.layers >}} layers, {{< var c06.hyb.attention >}} are attention layers, one in every {{< var c06.hyb.every >}}, and {{< var c06.hyb.recurrent >}} are recurrent. The measurements agree. What the attention layers keep grows in step with the context. What the recurrent layers keep is {{< var c06.hyb.fixed_mb >}} MB at every length. The cache grows by {{< var c06.hyb.per_token_kb >}} KB per token, where the same model with attention in every layer would grow by {{< var c06.hyb.all_kb >}} KB.
+
+Two things change for a serving system. The formula now has a fixed term per conversation as well as a growing one, and the fixed term is not small: below about {{< var c06.hyb.break_even >}} tokens this model keeps *more* memory per conversation than an all-attention version would. And a state cannot be handled like rows. A cache can be cut at any token and a conversation resumed from there. A state has absorbed everything up to its last token and cannot be rolled back, so anything that reuses part of a cache must keep snapshots of the state instead.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A model has 32 query heads and 8 key and value heads. How large is a group, and how does its cache compare with multi-head attention?"}
+Each key and value head is shared by 4 query heads. The cache stores 8 keys and values per token and layer instead of 32, so it is a quarter of the size.
+:::
+
+::: {.callout-note collapse="true" title="Could a serving system switch a multi-head model to grouped-query attention to save memory?"}
+No. The number of key and value heads is the shape of the key and value projection weights, which were learned for that shape. Fewer bits per value is the saving that can be applied to a model as it stands.
+:::
+
+::: {.callout-note collapse="true" title="Why does rotating keys before quantising them not change what attention computes, apart from rounding?"}
+Attention uses a key only through its dot product with a query, and rotating both vectors by the same orthogonal matrix leaves a dot product unchanged.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: a 4-bit cache has a relative error of about a tenth, so about a tenth of the model's choices will change."}
+The size of the error does not decide the damage. The same error does far more harm in keys than in values, because a key error passes through the softmax. And where the error sits matters: the entries that tell one key from another are small, so an error that is small next to the whole key can be as large as they are.
+:::
+
+## What to remember
+
+- Two factors of the cache formula can shrink without touching the model's depth or the conversation: the key and value heads, and the bytes per value.
+- Grouped-query attention lets several query heads read one key and value head. It is ordinary attention with tied key and value weights, and it must be chosen before training.
+- Quantisation stores small integers and one step per vector. The largest entry sets the step, so the few outlier channels of real keys can waste almost every level.
+- A random rotation spreads a vector's energy without changing dot products. It repairs much of the damage, but it blurs the giant entries over the others without removing them.
+- Keys are more fragile than values. Here, 8 bits for keys and 4 for values kept nearly as many of the model's choices as 8 bits for both, and 4 bits for keys broke the text.
+- Some models keep a fixed-size state in most layers and rows in only a few: a fixed cost per conversation, and a much smaller cost per token.

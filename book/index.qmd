@@ -58,7 +58,7 @@ Every product is written with `*`, as in $2 * \dL * \dS$. Between two matrices, 
 
 ## Numbers come from runs
 
-A number in the text, a row in a table and a point on a chart are all read from result files that the scripts wrote on a real machine. If you run the scripts yourself, your files appear next to ours under `results/`.
+A number in the text, a row in a table and a point on a chart are all read from result files that the scripts wrote on a real machine. If you run the scripts yourself, your files appear next to ours under `results/` in the code repository.
 
 ## Figures that link to code
 
@@ -79,10 +79,12 @@ The examples use `{{< var model >}}`, a small open model built from the standard
 
 ## Get the code
 
+The code has a repository of its own, so it can be read and run without the book. Each chapter is one folder, and each script in it is complete: it loads the model, does one thing, and prints what it measured.
+
 ```bash
-git clone https://github.com/debnsuma/inference-at-scale.git
-cd inference-at-scale
-make setup     # install the pinned packages into .venv
-make check     # print the GPU, memory and versions of this machine
-make run       # run every script of every chapter
+git clone https://github.com/debnsuma/inference-at-scale-code.git
+cd inference-at-scale-code
+make setup                          # install the pinned packages into .venv
+uv run python 02-kv-cache/01_naive_loop.py
+make run                            # or run every script of every chapter
 ```

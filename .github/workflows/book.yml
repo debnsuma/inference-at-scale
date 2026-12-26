@@ -1,6 +1,7 @@
 name: Publish the book
 
-# Rebuilds the book from the code and the committed results, and publishes it to GitHub Pages.
+# Rebuilds the book from the code repository and its committed results, and publishes it to
+# GitHub Pages. The code repository is this repository's name with -code added.
 on:
   push:
     branches: [main]
@@ -20,12 +21,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}-code
+          path: code-repo
       - uses: astral-sh/setup-uv@v6
       - uses: quarto-dev/quarto-actions/setup@v2
       - name: Build the book and its PDF
         run: make book
         env:
           REQUIRE_PDF: "1"
+          CODE_DIR: code-repo
       - uses: actions/upload-pages-artifact@v3
         with:
           path: book/_book

@@ -1,11 +1,11 @@
 /* Marigold: off-white paper, black ink, one marigold accent, hard offset shadows.
    Colours and fonts come from bookkit/theme.py through the generated page head. */
 
-body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 17.5px; line-height: 1.65; }
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 17px; line-height: 1.55; }
 h1, h2, h3, h4, .title, .sidebar-title, .chapter-title { font-family: var(--font-display); color: var(--ink); letter-spacing: -0.01em; }
-h1.title { font-size: clamp(2.2rem, 5vw, 3.3rem); font-weight: 800; line-height: 1.05; text-wrap: balance; }
-h2 { font-size: 1.65rem; font-weight: 800; margin-top: 2.8rem; border-bottom: 0; padding-bottom: 0; }
-h3 { font-size: 1.2rem; font-weight: 600; margin-top: 2rem; }
+h1.title { font-size: clamp(1.8rem, 4vw, 2.4rem); font-weight: 800; line-height: 1.05; text-wrap: balance; }
+h2 { font-size: 1.5rem; font-weight: 800; margin-top: 2.8rem; border-bottom: 0; padding-bottom: 0; }
+h3 { font-size: 1.12rem; font-weight: 600; margin-top: 2rem; }
 .subtitle, p.subtitle { font-family: var(--font-body); color: var(--mute); font-size: 1.2rem; }
 a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--accent); text-decoration-thickness: 2px; text-underline-offset: 3px; }
 a:hover { background: var(--accent-soft); color: var(--ink); }
@@ -13,7 +13,7 @@ a:hover { background: var(--accent-soft); color: var(--ink); }
 strong { font-weight: 700; }
 
 /* The opening line of a chapter. */
-.lede { font-size: 1.28rem; line-height: 1.5; color: var(--mute); max-width: 36em; margin-bottom: 2rem; }
+.lede { font-size: 1.14rem; line-height: 1.5; color: var(--mute); max-width: 36em; margin-bottom: 2rem; }
 
 /* Dimension letters keep one colour everywhere. */
 .dS, .dD, .dH, .dd, .dL, .dV, .dB, .d1, .dP, .dG { font-style: italic; font-weight: 700; }
@@ -123,9 +123,9 @@ table td { border-top: 1px solid var(--grid); font-variant-numeric: tabular-nums
 
 /* Small screens: one column, figures and tables scroll sideways instead of shrinking to nothing. */
 @media (max-width: 767px) {
-  body { font-size: 16.5px; }
-  h2 { font-size: 1.4rem; }
-  .lede { font-size: 1.12rem; }
+  body { font-size: 15.5px; }
+  h2 { font-size: 1.25rem; }
+  .lede { font-size: 1.04rem; }
   .ias-card, .ias-figure, div.sourceCode, table, .callout { box-shadow: 3px 3px 0 var(--ink); }
   .ias-figure, .ias-fig { overflow-x: auto; padding: 8px; }
   .ias-figure svg { min-width: 560px; }
@@ -133,9 +133,3 @@ table td { border-top: 1px solid var(--grid); font-variant-numeric: tabular-nums
   table { display: block; overflow-x: auto; white-space: nowrap; }
   p > span.math.display, div.math.display { padding: 0.7rem 0.6rem; }
 }
-
-/* Large screens: scale the whole page up so it fills the window instead of leaving wide margins. */
-@media (min-width: 1900px) { body { zoom: 1.08; } }
-@media (min-width: 2300px) { body { zoom: 1.2; } }
-@media (min-width: 2900px) { body { zoom: 1.4; } }
-@media (min-width: 3600px) { body { zoom: 1.7; } }

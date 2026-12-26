@@ -18,6 +18,10 @@ book:
     - index.qmd
     - 01-introduction.qmd
     - 02-kv-cache.qmd
+    - 03-measuring-inference.qmd
+    - 04-batching.qmd
+    - 06-smaller-cache.qmd
+    - 07-scheduling.qmd
 
 format:
   html:
@@ -33,7 +37,7 @@ format:
     html-math-method: mathjax
     smooth-scroll: true
     grid:
-      sidebar-width: 290px
-      body-width: 840px
+      sidebar-width: 270px
+      body-width: 800px
       margin-width: 200px
       gutter-width: 2rem

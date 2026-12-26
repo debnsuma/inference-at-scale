@@ -1,0 +1,268 @@
+# Scheduling: what the GPU works on next {#sec-scheduling}
+
+::: lede
+A GPU that serves many people is never short of things to do. Somebody is halfway through an answer and wants the next word. Somebody else has just pasted in a long document and wants the first one. Both cannot be served in the same instant, and whichever the server chooses, the other one waits. Scheduling is the art of choosing well, dozens of times a second.
+:::
+
+## One GPU, many conversations
+
+Start with the loop that a server runs, because everything in this chapter is a decision made inside it.
+
+A language model writes one token for each trip through its layers. Call one such trip a **pass**. @sec-intro measured a pass that carries a single token for a single user and found the GPU almost idle during it: the time goes into fixed costs, not arithmetic. So a server does the obvious thing and puts several conversations into the same pass. Each sequence that is in the middle of its answer hands in one token, its newest, and gets one token back. Five users, five tokens, one pass, and it takes hardly longer than a pass for one.
+
+Each of those conversations needs its own KV cache, the store of keys and values from @sec-kv that saves the model from rereading the context. The server in this chapter keeps a fixed number of **slots**, and a slot is simply room for one conversation's cache. A request that holds a slot is being served. A request without one is waiting.
+
+Two things happen between passes. A sequence that has written its last token leaves and gives up its slot. And a request that was waiting can take a free slot and join. This coming and going after every single pass, with no waiting for a whole group to finish together, is what people mean by **continuous batching**.
+
+It also changes what kind of decision a server can make. A server that forms a group of requests and runs the group until every answer in it is complete decides once per group: who is in, who waits. That is **request-level scheduling**. A server whose sequences come and go between passes gets to decide again before every pass, and a pass is also called an iteration, so this is **iteration-level scheduling**. Everything in this chapter is iteration-level: the question is never "which requests shall I run", it is "what goes into the next pass".
+
+There is one catch for the newcomer. It cannot start writing straight away, because its prompt has not been read. All of the prompt's tokens have to go through the model first, to fill the cache and to produce the first token. That is **prefill**. So a pass can hold two very different kinds of work side by side: single tokens from sequences that are writing, and whole prompts from requests that have just been let in.
+
+The first script of the chapter runs this loop on `{{< var model >}}` with four small requests, A to D, and only three slots, and prints what every slot did in every pass.
+
+{{< include _generated/out_c07_loop.html >}}
+
+::: {#fig-c07-loop}
+{{< include _generated/fig_c07_loop.html >}}
+
+The same run as a picture: one column per pass, one row per cache slot. Marigold marks a prompt being read. Drawn from the output above.
+:::
+
+Follow it from left to right. In pass 1, A and B are both new, so the pass carries both prompts, and both get their first token out of it. From pass 2 they write, one token each per pass. C arrives a little later and is let in at the next pass boundary: that pass carries C's whole prompt *and* a token each for A and B. D arrives when all three slots are taken, so it has to wait. B finishes first, its slot comes free, and D moves into it one pass later.
+
+The last line of the output is a check worth pausing on. Each request's answer was compared with what the model writes when it has the GPU entirely to itself, and {{< var c07.spark.loop.same >}} of {{< var c07.spark.loop.requests >}} came out token for token the same. Sharing a pass changes *when* a token is computed and never *which* token it is, because a token only ever reads the cache of its own slot.
+
+The code that runs a pass is in `code/07-scheduling/engine.py`, about a hundred lines, built on the weights of the real model. It lays all the tokens of a pass out as one flat batch of rows, pushes them through every layer together, and lets only the attention step know which row belongs to which slot. This chapter is about the layer above it: deciding which tokens go into the pass at all.
+
+## The conflict at the heart of scheduling
+
+Look again at the pass in which C joined. A and B each wanted one token from that pass. They got it, but only when the whole pass was finished, and the pass also had C's prompt in it. Nothing comes out of a pass until all of it is done. So the time A and B waited for that token was the time of their own tiny piece of work plus the time of C's prompt.
+
+C's prompt was 64 tokens and the pass took barely longer than usual. Now imagine the newcomer brings a long contract, or a codebase, or an hour of chat history. The next script measures exactly that. It sets {{< var c07.spark.stall.running >}} sequences decoding, times the pass that gives each of them one token, and then times the same pass with a newcomer's prompt added to it.
+
+{{< include _generated/out_c07_stall.html >}}
+
+::: {#fig-c07-stall}
+{{< include _generated/fig_c07_stall.html >}}
+
+The time the running sequences wait for their next token, as a longer and longer prompt joins their pass. Measured on the {{< var spark.name >}}.
+:::
+
+On their own, the running sequences get a token every {{< var c07.spark.stall.decode >}} ms. A prompt of 128 tokens joining them is hardly felt. A prompt of 4,096 tokens turns the same decode step into {{< var c07.spark.stall.p4096.ms >}} ms, which is {{< var c07.spark.stall.p4096.x >}} times slower. For that one pass, every user who was happily reading a flowing answer sees it freeze.
+
+The figure in brackets on each line is the newcomer's prefill timed with nobody else in the pass, and it is nearly the same number as the mixed pass. That tells us who is paying for what. The running sequences add almost nothing to the pass. The prompt sets its length, and everybody in the pass waits for it.
+
+A freeze like this has a name, a **stall**, and it is the reason scheduling is hard. Remember the two numbers a user feels. Time to first token (TTFT) is the wait before an answer starts. Time per output token (TPOT) is the gap between tokens once it is flowing. Letting the newcomer in at once gives it the best TTFT it can possibly have. It also gives everyone else, for one gap, a TPOT many times worse than usual. Making the newcomer wait protects everyone's TPOT and costs the newcomer its TTFT. One GPU, one pass at a time: improving one person's number spends another person's.
+
+## Two simple answers
+
+The two obvious rules sit at the two ends of that trade.
+
+**Prefill first.** Whenever a request is waiting and a slot is free, put its whole prompt into the very next pass. This is what the loop in @fig-c07-loop did. New requests start as early as they possibly can, so TTFT should be as low as it gets. The slots fill up quickly, which keeps the GPU busy with many sequences at once, and that is good for throughput. The price is the one just measured: every long prompt that arrives freezes everyone who is mid-answer.
+
+**Decode first.** Never interrupt an answer. As long as any sequence is still writing, passes carry decode steps only, and prompts wait outside. Only when nobody is writing does the server read the prompts that have piled up. Every gap between tokens is as short as it can be, so there are no stalls at all. But a newcomer may wait for every answer ahead of it to finish before its prompt is even looked at. And as sequences finish one by one, the passes carry fewer and fewer tokens while new work stands idle at the door, so the GPU is used less well.
+
+Think of a bus. Prefill first is the driver who stops for every passenger at the roadside, however much luggage they have: nobody waits long at the stop, and everybody on board is late. Decode first is the driver who will not open the doors until the bus has emptied: a smooth ride, and a long cold wait outside.
+
+## Chunked prefill: no pass is long
+
+Both rules treat a prompt as something that must be read in one go. It does not have to be. A prompt is read in one pass only out of habit. The KV cache makes it possible to read it in pieces: push the first 500 tokens through, and their keys and values are in the cache; push the next 500 through, and they find the first 500 waiting for them there, exactly as a decode step finds the whole context waiting. The result is identical to reading the prompt in one pass, and the tests of this chapter check it to four decimal places.
+
+That suggests a third rule. Give every pass a **token budget**, a ceiling on how many tokens it may carry in total. Sequences that are writing go in first, one token each, because they are cheap and somebody is watching them. Whatever is left of the budget is filled with the next piece, or **chunk**, of a waiting prompt. A long prompt is spread over several passes. No pass is long, so nobody stalls for long, and the newcomer still makes progress in every pass. This is **chunked prefill**, and the rule for filling a pass, decode steps first and then prompt chunks up to the budget, is often called **stall-free batching**.
+
+A tiny example. Three users are writing and a prompt of 4,096 tokens arrives. With a budget of 512, each pass has room for 512 - 3 = 509 prompt tokens. Eight passes read 8 * 509 = 4,072 of them, and a ninth reads the last 24 and produces the newcomer's first token. The three users get a token out of every one of those nine passes.
+
+Seen this way, the three policies are not three programs. They are one loop with three answers to a single question: how many prompt tokens may the next pass carry?
+
+::: {#fig-c07-room .column-page-right}
+{{< include _generated/panel_c07_room.html >}}
+
+The next pass under each policy, when three sequences are writing and a 4,096-token prompt is waiting. The whole difference between the policies is the function on the right.
+:::
+
+1. **Prefill first** answers "as many as there are". The room is unlimited.
+2. **Decode first** answers "none, while anyone is writing". Once nobody is, the room is unlimited, because there is no one left to stall.
+3. **Chunked prefill** answers "what is left of the budget". Each sequence that is writing uses up one token of it.
+
+Before trusting any of this on real traffic, replay the single moment from the example: three users mid-answer, and a {{< var c07.spark.one.prompt >}}-token prompt arriving {{< var c07.spark.one.arrival >}} ms in. The next script runs that moment under all three policies on the real model.
+
+{{< include _generated/out_c07_one.html >}}
+
+::: {#fig-c07-race}
+{{< include _generated/anim_c07_race.html >}}
+
+The same arrivals replayed under two policies, with every pass drawn to scale from the measured run on the {{< var spark.name >}}. Black dots are the moments one of the three users received a token, and marigold dots are the newcomer's tokens.
+:::
+
+Take the three policies in turn.
+
+Under prefill first the newcomer had its first token after {{< var c07.spark.one.prefill_first.ttft >}} ms. The three users, who normally see a token every {{< var c07.spark.one.prefill_first.usual >}} ms, sat through one gap of {{< var c07.spark.one.prefill_first.worst >}} ms. In the animation that is the single wide marigold block with no dots beneath it.
+
+Under decode first the users noticed nothing at all: their worst gap was {{< var c07.spark.one.decode_first.worst >}} ms. The newcomer paid for it with a first token after {{< var c07.spark.one.decode_first.ttft >}} ms, because its prompt was not touched until all three answers were complete.
+
+Under chunked prefill the prompt went in over {{< var c07.spark.one.chunked.passes >}} passes, as the arithmetic above said it would. The users' worst gap was {{< var c07.spark.one.chunked.worst >}} ms. That is longer than usual, and it is not a freeze.
+
+Now look at the newcomer's TTFT under chunked prefill: {{< var c07.spark.one.chunked.ttft >}} ms, against {{< var c07.spark.one.prefill_first.ttft >}} ms when its prompt went in whole. The usual way of describing chunked prefill is that the newcomer pays, with a later first token, for everyone else's smoothness. On this machine, at this chunk size, it paid little or nothing. The {{< var c07.spark.one.chunked.passes >}} passes that carried a piece took {{< var c07.spark.one.chunked.prompt_ms >}} ms between them, three users included, and the one pass that carried the whole prompt took {{< var c07.spark.one.prefill_first.prompt_ms >}} ms.
+
+One reason is visible in the arithmetic of attention. A pass over a whole prompt of [S]{.dS} tokens builds a table of $\dS * \dS$ scores in every head, every token against every token, and then the causal mask throws away the half in which a token would look forward. A piece never builds most of that wasted half: its tokens are compared with the tokens before them and with each other, and with nothing that comes later. Eight pieces of an eighth each compute a little over half of the table. The stall measurements earlier say the same thing from the other side: on this machine, doubling the prompt from 2,048 to 4,096 tokens much more than doubled the time of the pass.
+
+It would be a mistake to carry that result to other hardware. The same script on the {{< var a100.name >}} reads the whole prompt in one pass of {{< var c07.a100.one.prefill_first.prompt_ms >}} ms, far faster than the smaller machine, while its ordinary decode step is no quicker at all, {{< var c07.a100.one.prefill_first.usual >}} ms. There the {{< var c07.a100.one.chunked.passes >}} pieces took {{< var c07.a100.one.chunked.prompt_ms >}} ms between them, and the newcomer's first token came after {{< var c07.a100.one.chunked.ttft >}} ms instead of {{< var c07.a100.one.prefill_first.ttft >}} ms. Every pass has a fixed cost, whatever is in it, and a GPU that reads thousands of tokens in the time of a few such passes gains little from spreading a prompt over many of them. On that machine the newcomer does pay for the users' smooth answers, whose worst gap fell from {{< var c07.a100.one.prefill_first.worst >}} ms to {{< var c07.a100.one.chunked.worst >}} ms. Whether chunking costs the newcomer anything is a fact about the hardware, and it has to be measured.
+
+## A scheduler from scratch
+
+Here is the loop that produced those numbers. It is the serving loop from the start of the chapter with one new line of thought in it: before each pass, plan.
+
+::: {#fig-c07-serve .column-page-right}
+{{< include _generated/panel_c07_serve.html >}}
+
+The scheduler's loop and the code that implements it. Every pass goes through these five steps.
+:::
+
+1. **Let arrivals in.** Every request carries the time it arrives. Those whose time has come join the waiting queue.
+2. **Plan the pass.** `plan` returns the sequences that will each write a token, and the prompt pieces that fit in the room the policy allows.
+3. **Run the pass.** All of it goes through the model together. The clock moves forward by the measured time of the pass, so a long pass really does delay everything after it.
+4. **Hand out tokens.** Every sequence whose prompt is completely read gets a token, stamped with the time. Those stamps are all the raw data needed for TTFT, TPOT and stalls.
+5. **Let the finished leave.** A sequence that has written its last token frees its slot for whoever is waiting.
+
+The planning step is short enough to read in full.
+
+{{< include _generated/code_c07_plan.html >}}
+
+It asks the policy for the room, lines up the prompts that still have tokens to read, and deals out the room in that order until it runs out. A prompt that has not started yet also needs a free slot. If there is none, it stays in the queue, however much room the pass has.
+
+One detail of the replay deserves to be said plainly. The scheduler does not sleep while it waits for the next arrival. When there is nothing to do, it moves its clock straight to the time of the next request. All the work is real and every pass is timed on the GPU. Only the idle gaps are skipped, which changes none of the results and keeps the runs short.
+
+## The same traffic, three ways
+
+A single arrival is a demonstration. A policy has to be judged on traffic. The next script builds a workload of {{< var c07.spark.pol.requests >}} requests that arrive at random moments, {{< var c07.spark.pol.rate >}} per second on average. Most have a short prompt of 64 to 256 tokens, like a chat message. {{< var c07.spark.pol.long >}} of them have a long one, 2,048 to 4,096 tokens, like a pasted document. Answers are 24 to 72 tokens long. The workload is generated from a fixed seed, so all three policies face exactly the same requests at exactly the same times, with 8 slots.
+
+For each policy the script reports the mean TTFT and its **95th percentile**, the value that 95 requests in 100 stayed under, which says how bad the unlucky cases were. It reports the mean TPOT, the 99th percentile of the gap between tokens, and the **worst stall**: the longest silence any user sat through mid-answer.
+
+{{< include _generated/out_c07_policies.html >}}
+
+::: {#fig-c07-policies}
+{{< include _generated/fig_c07_policies.html >}}
+
+What a newcomer waits for and the worst that a user mid-answer sat through, for the same {{< var c07.spark.pol.requests >}} requests under each policy. Measured on the {{< var spark.name >}}.
+:::
+
+**Decode first** kept its promise and no other. Its worst stall was {{< var c07.spark.pol.decode_first.stall >}} ms, about one ordinary pass, and its TPOT was the best of the three. But the mean TTFT was {{< var c07.spark.pol.decode_first.ttft >}} ms. Under steady traffic somebody is nearly always writing, so prompts wait a very long time for a moment when nobody is.
+
+**Prefill first** gave a mean TTFT of {{< var c07.spark.pol.prefill_first.ttft >}} ms and a worst stall of {{< var c07.spark.pol.prefill_first.stall >}} ms. Its mean TPOT, {{< var c07.spark.pol.prefill_first.tpot >}} ms, is the worst of the three, because the stalls are averaged into it. A mean hides what happened, though. Most gaps were short and a few were enormous, which is what the 99th percentile of {{< var c07.spark.pol.prefill_first.p99 >}} ms shows.
+
+**Chunked prefill**, with a budget of {{< var c07.spark.pol.budget >}}, had a worst stall of {{< var c07.spark.pol.chunked.stall >}} ms and a mean TTFT of {{< var c07.spark.pol.chunked.ttft >}} ms. The second number is the surprise. Prefill first exists to make TTFT small, so how can anything match it at its own game? Because a long pass does not only stall the sequences that are writing. It also blocks the door. A short chat message that arrives just after a long prompt has gone in cannot start until that pass ends, so the long prompt's cost lands on the newcomers behind it too. Short passes mean the door opens many times a second.
+
+The last block of the output is about throughput. At {{< var c07.spark.pol.rate >}} requests per second the server is not always busy, and a server that keeps up with its arrivals produces tokens at the pace they are asked for, whatever the policy. To see how fast each policy *can* go, the script hands over the same requests all at once, as a backlog. Prefill first cleared it at {{< var c07.spark.pol.prefill_first.backlog_tps >}} tokens per second, decode first at {{< var c07.spark.pol.decode_first.backlog_tps >}} and chunked prefill at {{< var c07.spark.pol.chunked.backlog_tps >}}. Decode first is slowest for the reason given earlier: it lets its passes run half empty while work waits outside.
+
+The output also counts answers. {{< var c07.spark.pol.same >}} of the {{< var c07.spark.pol.requests >}} requests received exactly the same tokens under all three policies. In exact arithmetic it would always be all of them, and the tests confirm that with 32-bit numbers on a small model. The real model runs in 16 bits, where sums come out very slightly differently depending on which other sequences share the pass. When two candidate tokens are almost tied, that can tip the choice, and from there the two texts go their own ways. Neither is wrong. A scheduler decides when work is done, and has no say in what the model computes.
+
+The same script on the {{< var a100.name >}} is worth setting beside these numbers, because that machine reads prompts several times faster.
+
+| Policy | Spark: mean TTFT | Spark: worst stall | Spark: backlog | A100: mean TTFT | A100: worst stall | A100: backlog |
+|:---|---:|---:|---:|---:|---:|---:|
+| Prefill first | {{< var c07.spark.pol.prefill_first.ttft >}} ms | {{< var c07.spark.pol.prefill_first.stall >}} ms | {{< var c07.spark.pol.prefill_first.backlog_tps >}} tok/s | {{< var c07.a100.pol.prefill_first.ttft >}} ms | {{< var c07.a100.pol.prefill_first.stall >}} ms | {{< var c07.a100.pol.prefill_first.backlog_tps >}} tok/s |
+| Decode first | {{< var c07.spark.pol.decode_first.ttft >}} ms | {{< var c07.spark.pol.decode_first.stall >}} ms | {{< var c07.spark.pol.decode_first.backlog_tps >}} tok/s | {{< var c07.a100.pol.decode_first.ttft >}} ms | {{< var c07.a100.pol.decode_first.stall >}} ms | {{< var c07.a100.pol.decode_first.backlog_tps >}} tok/s |
+| Chunked prefill | {{< var c07.spark.pol.chunked.ttft >}} ms | {{< var c07.spark.pol.chunked.stall >}} ms | {{< var c07.spark.pol.chunked.backlog_tps >}} tok/s | {{< var c07.a100.pol.chunked.ttft >}} ms | {{< var c07.a100.pol.chunked.stall >}} ms | {{< var c07.a100.pol.chunked.backlog_tps >}} tok/s |
+
+Decode first is the clear loser on both machines. Between the other two, the faster GPU changes the picture. Its long passes are short enough that prefill first gives the lower mean TTFT, and chunked prefill buys its smaller worst stall with a later first token. On the {{< var spark.name >}}, where a long prompt takes several times longer to read, chunked prefill wins on both counts. The slower a machine reads prompts, compared with how fast it writes tokens, the more a long pass hurts and the more there is to gain by cutting it up.
+
+## Choosing the chunk size
+
+Chunked prefill has one dial, the token budget, and the two simple policies live at its two ends. Turn it all the way up and a whole prompt fits in one pass, which is prefill first. Turn it down towards nothing and prompts barely move while anyone is writing, which is decode first. The interesting question is what happens in between, so the next script replays the same workload at several budgets.
+
+{{< include _generated/out_c07_chunk.html >}}
+
+The script begins with the cost of chunking on its own, away from any traffic: a single 4,096-token prompt on an idle server, read in pieces of each size. In one piece it takes {{< var c07.spark.chunk.b4096.alone >}} ms. In pieces of 512 it takes {{< var c07.spark.chunk.b512.alone >}} ms, in pieces of 256 it takes {{< var c07.spark.chunk.b256.alone >}} ms, and in pieces of 64 it takes {{< var c07.spark.chunk.b64.alone >}} ms.
+
+Two things grow as the pieces shrink. Each pass pays its fixed cost again, the one that makes a decode step take about {{< var c07.spark.stall.decode >}} ms however little is in it. And each piece has to read the keys and values of every piece before it out of the cache, so the same growing cache is walked through once per piece: 64 trips for the smallest pieces where pieces of 512 make 8. The comparisons that matter are the same in total. The overhead around them is not. On this machine that overhead only takes over below a few hundred tokens, because the very largest pass is so expensive here. On the {{< var a100.name >}} there is no such dip: one piece takes {{< var c07.a100.chunk.b4096.alone >}} ms, pieces of 512 take {{< var c07.a100.chunk.b512.alone >}} ms and pieces of 64 take {{< var c07.a100.chunk.b64.alone >}} ms, each smaller size costing more than the last.
+
+Then comes the workload, shown in the next two figures.
+
+::: {#fig-c07-chunk-ttft}
+{{< include _generated/fig_c07_chunk_ttft.html >}}
+
+Turning the dial down: with a small budget, long prompts are slow to start. Measured on the {{< var spark.name >}}.
+:::
+
+::: {#fig-c07-chunk-stall}
+{{< include _generated/fig_c07_chunk_stall.html >}}
+
+Turning the dial up: with a large budget, the stalls come back. Same runs as @fig-c07-chunk-ttft.
+:::
+
+Follow the worst stall from the smallest budget to the largest. It grows from {{< var c07.spark.chunk.b64.stall >}} ms to {{< var c07.spark.chunk.b4096.stall >}} ms, because the budget is the size of the largest pass, and the largest pass is the longest wait.
+
+Now follow the time to first token in the other direction. As the budget shrinks, a long prompt needs more and more passes: at 64 tokens per pass, a 4,096-token prompt needs at least 64 of them. Under traffic the overhead just measured becomes a queue. With a budget of 64 the long prompts waited {{< var c07.spark.chunk.b64.long >}} ms on average for their first token, and the short prompts, queueing behind them, waited {{< var c07.spark.chunk.b64.short >}} ms. The server could no longer read prompts as fast as they arrived, and its throughput fell to {{< var c07.spark.chunk.b64.tps >}} tokens per second from the {{< var c07.spark.chunk.b512.tps >}} it managed at 512.
+
+Between the extremes there is a wide, comfortable valley. On this machine a budget of 512 gives long prompts a first token in {{< var c07.spark.chunk.b512.long >}} ms with a worst stall of {{< var c07.spark.chunk.b512.stall >}} ms, and 1,024 gives {{< var c07.spark.chunk.b1024.long >}} ms and {{< var c07.spark.chunk.b1024.stall >}} ms. The right value is a property of the hardware and the model: a GPU that reads prompts faster can afford a larger budget for the same stall. That is why serving systems expose this number as a setting, and why it is worth measuring on the machine that will carry the traffic.
+
+## Who goes first, and why queues explode
+
+Two questions remain, and both are about waiting.
+
+The first is about order. When several prompts are waiting for room in a pass, the scheduler so far has taken them in order of arrival: **first come, first served**. It is the fairest rule to state, and it has a known weakness. A short prompt that arrives just behind a long one waits for all of the long one's chunks, although it needs only a sliver of a pass. This is called **head-of-line blocking**, and anyone who has stood at a supermarket checkout with one item behind a full trolley knows it. The alternative is **shortest first**: give the room in each pass to the prompt with the fewest tokens left to read. In `plan` this is the one line that sorts the queue.
+
+{{< include _generated/out_c07_order.html >}}
+
+This run uses a busier server, {{< var c07.spark.order.rate >}} requests per second, so that there is usually a queue to put in order. With shortest first, the short prompts' mean TTFT went from {{< var c07.spark.order.fcfs.short >}} ms to {{< var c07.spark.order.shortest.short >}} ms. Most requests are short, so the mean over everyone improved as well, from {{< var c07.spark.order.fcfs.ttft >}} ms to {{< var c07.spark.order.shortest.ttft >}} ms.
+
+Somebody paid for that. The long prompts' mean TTFT went from {{< var c07.spark.order.fcfs.long >}} ms to {{< var c07.spark.order.shortest.long >}} ms, and the unluckiest long prompt waited {{< var c07.spark.order.shortest.long_max >}} ms for its first token, against {{< var c07.spark.order.fcfs.long_max >}} ms under first come, first served. Each short prompt that arrived was let past it. If short prompts never stop arriving, a long one can be overtaken for ever, which is called **starvation**. Real schedulers that favour short work therefore also let a request's priority rise with the time it has waited, so that nobody is passed over indefinitely.
+
+Order is only the simplest form of a larger subject. Real services sort their traffic into **priority classes**: a person waiting at a chat window goes ahead of an overnight job that summarises documents. When a high-priority request arrives and every slot is taken, a scheduler may **preempt** a low-priority sequence, which means pausing it mid-answer to hand over its place. If its cache is kept, it resumes where it stopped. If the memory is needed too, its cache is dropped and its prompt and the tokens it had written are prefilled again later, so preemption is paid for in repeated work. And when many customers share one server, fairness is better counted in tokens than in requests. One request with a 4,000-token prompt uses far more of the GPU than one with 40, so a scheduler that takes turns by request lets the heaviest user crowd out the rest. Keeping a running count of the tokens served to each customer, and serving next whoever has had least, shares the GPU itself.
+
+The second question is why any of this gets so much worse when a service is busy. The last script keeps the requests and the server the same and changes only how fast the requests arrive.
+
+{{< include _generated/out_c07_load.html >}}
+
+::: {#fig-c07-load}
+{{< include _generated/fig_c07_load.html >}}
+
+The same requests, arriving faster and faster. Waiting stays low for a long while and then climbs steeply. Measured on the {{< var spark.name >}}.
+:::
+
+From 1 to 2 requests per second the mean TTFT hardly moves: {{< var c07.spark.load.r1.ttft >}} ms, then {{< var c07.spark.load.r2.ttft >}} ms. From 5 to 6 it goes from {{< var c07.spark.load.r5.ttft >}} ms to {{< var c07.spark.load.r6.ttft >}} ms. The same single extra request per second costs almost nothing in one place and a great deal in the other.
+
+The "sequences per pass" figure shows why. At low rates most of the 8 slots are empty, and a new request walks straight in. At the highest rate the passes carry {{< var c07.spark.load.r6.occupancy >}} sequences on average: most of the slots are taken most of the time, there are moments when all of them are, and then a newcomer has to wait for somebody to finish. The last line of each block tells the same story. After the final request arrived, the busiest run still had {{< var c07.spark.load.r6.drain >}} seconds of work left, where the quietest had {{< var c07.spark.load.r1.drain >}}.
+
+This shape is not special to language models. It belongs to every queue. Write $\rho$ for the **utilisation**, the share of the server's capacity that the arriving work uses up. For the simplest queue, one server and arrivals at random, the average wait is
+
+$$\text{wait} = \frac{\rho}{1 - \rho} * \text{time to serve one request}$$
+
+At $\rho = 0.5$ the wait equals one service time. At 0.9 it is nine. At 0.95 it is nineteen, and at 1 the formula divides by zero, which is its way of saying that the queue grows without limit. The cause is the randomness of arrivals. Requests come in clumps, a clump creates a backlog, and a server with little spare capacity needs a long time to work a backlog off, during which the next clump arrives. A server with many slots is not that simple queue, but the bend in the curve is the same one.
+
+The formula also states the condition for a queue to be stable at all: $\rho$ must stay below 1. The work arriving each second, which is the arrival rate times the GPU time one request needs, has to be less than the work the server can do in a second. When it is not, no ordering helps, because every ordering leaves the same amount of work undone, and the queue simply lengthens for as long as the overload lasts.
+
+A server that knows this protects itself. **Admission control** means deciding at the door: when the queue is already longer than can be served within a tolerable time, a new request is refused at once with a "busy, try again" answer. Refusing work to keep the admitted requests fast is called **load shedding**. It sounds harsh, and it is kinder than the alternative, in which every user waits longer and longer and most give up anyway after the server has spent time on them.
+
+The practical lesson is uncomfortable. A GPU that is busy 95% of the time looks efficient on a cost report and feels dreadful to its users. Scheduling policies can share out the waiting more or less fairly, and a good one wastes less of the GPU. None can remove the waiting once the work that arrives approaches what the server can do. Past that point the only cures are more capacity or fewer admitted requests.
+
+There is one more way out of the conflict this chapter began with, and it is the logical end of everything measured here. The passes in this chapter are **fused**: prompt chunks and decode steps travel through the model together, in one batch, and chunking only limits how much they disturb each other. The disturbance exists because the two kinds of work share a GPU. Give them one each, with prompts read on one machine and the finished cache handed to another that does nothing but decode, and a long prompt can no longer delay anyone's next token at all. That arrangement is called disaggregated serving. It trades the interference for the cost of moving a cache between machines, and a scheduler on a single GPU is what it has to beat.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="Three users are mid-answer and a long prompt joins their pass. Whose time does the pass cost?"}
+Everyone's in the pass. Nothing comes out of a pass until all of it has been computed, so each of the three users waits the full length of the pass for a single token, and that length is set almost entirely by the prompt.
+:::
+
+::: {.callout-note collapse="true" title="With a token budget of 512 and 12 sequences writing, how many passes does a 2,000-token prompt need?"}
+Each pass has room for 512 - 12 = 500 prompt tokens, so the prompt needs 4 passes. Its first token comes out of the fourth.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: chunked prefill always makes a long prompt's first token later than prefill first would."}
+The word "always" is the flaw. It was true on the faster machine, where reading a prompt in one pass is quick and the fixed cost of nine passes outweighs it. It was false on the smaller one, where one huge pass costs more than its pieces. And under traffic a long pass also blocks every other newcomer while it runs, which chunking avoids. The cost is real when chunks are small or prefill is fast, and it has to be measured.
+:::
+
+::: {.callout-note collapse="true" title="A service runs at 90% utilisation and traffic grows by 5%. Why is that more serious than it sounds?"}
+Waiting grows like $\rho / (1 - \rho)$. Going from 0.90 to 0.945 moves that factor from 9 to about 17, so the average wait nearly doubles for a 5% rise in traffic. Near capacity, small increases in load produce large increases in delay.
+:::
+
+## What to remember
+
+- A pass finishes as a whole. A long prompt in a pass delays the next token of every sequence in it, which makes one newcomer's time to first token everyone else's time per output token.
+- Prefill first starts requests early and stalls answers. Decode first never stalls an answer and makes newcomers wait for a quiet moment that busy traffic rarely offers.
+- Chunked prefill gives every pass a token budget: one token for each sequence that is writing, and the rest for a piece of a prompt. No pass is long, so nobody waits long.
+- The budget is a dial. Too large and the stalls return. Too small and the fixed cost of a pass makes prompts slow to read. Measure it on the hardware that will serve.
+- First come, first served lets a long prompt block short ones behind it. Shortest first fixes that and can starve long prompts unless waiting raises priority.
+- Waiting grows like $\rho / (1 - \rho)$. No policy rescues a server whose arrivals approach its capacity.

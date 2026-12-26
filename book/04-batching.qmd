@@ -1,0 +1,270 @@
+# Batching {#sec-batching}
+
+::: lede
+A GPU that writes one token for one user is doing almost nothing. It can write a token for dozens of users in nearly the same time, as long as their sequences travel through the model together. Who gets to travel together, and when they may get on and off, turns out to matter as much as the hardware.
+:::
+
+## One request leaves the GPU nearly empty
+
+@sec-intro ended its look at decoding with an uncomfortable picture: a very large engine idling. A decode step carries a single token through the model, and for that one token the GPU must still visit every layer and read every one of the model's weights. The arithmetic for one token is tiny. The step is mostly fixed cost.
+
+Think of a lift in a tall building. It takes the same time to climb forty floors whether one person is standing in it or eight. If people use it one at a time, almost all of the electricity and almost all of the waiting is spent moving an empty box. Nobody would run a building that way.
+
+The claim is easy to test. Give the model several sequences at once, so that a single pass carries one new token for each of them, and time that pass. The number of sequences that share a pass is the **batch size**, written [B]{.dB}. The script below starts [B]{.dB} sequences that each hold {{< var c04.context >}} tokens of context, and times one decode step for [B]{.dB} from 1 to {{< var c04.b_max >}}.
+
+{{< include _generated/out_c04_step.html >}}
+
+::: {#fig-c04-step}
+{{< include _generated/fig_c04_step_vs_batch.html >}}
+
+One decode step as the batch grows. The step gets a little slower. The cost of each token in it collapses. Measured on the {{< var spark.name >}}.
+:::
+
+Read the "one step" figures first. A step for one sequence took {{< var c04.step1 >}} ms, close to what @sec-intro measured. A step for {{< var c04.b_max >}} sequences took {{< var c04.step_max >}} ms. That is {{< var c04.b_max >}} times the tokens for {{< var c04.step_ratio >}} times the time. {{< var c04.pair_note >}}
+
+The reason is the one given above. Most of a small decode step is spent fetching the weights from memory and launching thousands of small operations, and that cost is paid once per step, not once per sequence. The extra sequences ride along on work that was being done anyway. Only when the batch is large enough to give the GPU real arithmetic to do does the step time begin to climb, which is what the last rows show.
+
+On the {{< var a100.name >}}, a far larger GPU, the climb never starts. One sequence took {{< var c04.a100.step1 >}} ms a step and {{< var c04.b_max >}} sequences took {{< var c04.a100.step_max >}} ms. At this size of model that machine's step is all fixed cost, and {{< var c04.b_max >}} sequences do not come close to filling it.
+
+::: {#fig-c04-tokens}
+{{< include _generated/fig_c04_tokens_vs_batch.html >}}
+
+Tokens written per second, added up over every sequence in the batch. Same model, same GPU, same code.
+:::
+
+For the operator this is the number that pays the bills. One sequence at a time, this machine writes {{< var c04.tps1 >}} tokens per second. With {{< var c04.b_max >}} in the batch it writes {{< var c04.tps_max >}}, which is {{< var c04.tps_ratio >}} times as many from the same hardware in the same hour. Serving requests together in one pass is called **batching**, and few techniques in this book move throughput as far.
+
+Two things in that output are the price, and they should be noticed now. Each user's tokens arrive a step apart, and the step got longer, so every user's text flows more slowly than it would alone. And the last figure on each line is the KV cache of @sec-kv: every sequence in the batch holds its own, so the memory grows in step with [B]{.dB}. Both come back at the end of the chapter. First there is a practical problem: real requests are not all the same length, do not arrive at the same moment, and do not finish together.
+
+## A batch is a rectangle
+
+A GPU does its work on tensors, and a tensor is a rectangle. To push four prompts through the model in one pass they must be stacked into a block of token ids with [B]{.dB} rows and [S]{.dS} columns. Four prompts of 7, 3, 5 and 2 tokens do not form a rectangle, so the short ones are filled out with a meaningless filler token until every row is as long as the longest. This is **padding**.
+
+Padding raises two questions at once: on which side should the filler go, and how do we stop the model from reading it as text?
+
+::: {#fig-c04-rectangle}
+{{< include _generated/fig_c04_rectangle.html >}}
+
+Four prompts padded on the left, three decode steps into their answers. Every row ends in the same column, so one new column serves every sequence. The mask on the right records which cells are real.
+:::
+
+**Pad on the left.** The next token of a sequence is predicted from its last position. If the filler went on the right, the last real token of each row would sit in a different column, and after the first step the new tokens would have to be squeezed in between text and filler. With the filler on the left, every row ends in the last column. The scores for all [B]{.dB} next tokens are read from one column, each step appends one column to every row, and the KV cache of every sequence grows by one row at the same moment. That is the picture in @fig-c04-rectangle.
+
+**Mask the padding.** The model has no idea that some cells are filler unless it is told. Alongside the token ids we pass an **attention mask** of the same shape, holding 1 for a real token and 0 for padding. Inside attention, a 0 removes that position from the list of things a token may look at, exactly as the causal mask of @sec-kv removes the future. A padded cell still gets computed, and still occupies a row in the cache, but no real token ever takes anything from it.
+
+There is one more detail. A model needs to know where in the text each token sits. If positions were simply counted across the rectangle, a prompt with five cells of padding in front would believe it starts at position 5. So positions are counted over real tokens only: the first real token of every row is position 0, whatever stands before it. Models that encode only the distance between tokens would tolerate the shift, but counting real tokens is correct for every kind.
+
+All three decisions fit in one small function.
+
+{{< include _generated/code_c04_pad_left.html >}}
+
+With the rectangle built, prefill and decode look almost the same as they did for one sequence in @sec-intro. The only additions are the mask and the positions.
+
+{{< include _generated/code_c04_prefill.html >}}
+
+{{< include _generated/code_c04_decode_step.html >}}
+
+In `decode_step` the mask gains a column of ones, because the token being fed in is real for every row, and the cache that comes back is one column longer. The cache is now a block of shape ([B]{.dB}, [H]{.dH}, [S]{.dS}, [d]{.dd}) in each layer: one slab per sequence, stacked. Nothing is shared between rows. Each sequence reads only its own slab.
+
+That last sentence is a promise, and it can be checked. If the mask and the positions are right, a sequence in a batch computes exactly what it computes alone, so it must write the same tokens. The next script pads four prompts, prints the rectangle, and compares batched generation with generating each request by itself. It does this twice: on a two-layer model with random weights in 32-bit floats, where "the same" has a clean meaning, and on `{{< var model >}}`. Then it repeats the batch with the mask left out.
+
+{{< include _generated/out_c04_masks.html >}}
+
+The top block is @fig-c04-rectangle as the program sees it. Below it, "with mask" says yes for every request on the tiny model, and for {{< var c04.masks.same_real >}} of {{< var c04.masks.n >}} on the real one. "No mask" shows what the mistake looks like: request 0 is unharmed, because it is the longest and has no padding, and the padded requests write different text. On the tiny model {{< var c04.masks.changed_tiny >}} of {{< var c04.masks.n >}} sequences changed and on the real one {{< var c04.masks.changed_real >}} did. Nothing crashes and nothing warns. The answers are simply different from the ones the model would have given, which is why this check runs as an automated test in the repository.
+
+The last two lines deserve a careful reading. Even with the mask, a sequence's scores in the batch differ from its scores alone by up to {{< var c04.masks.gap >}}. That is not an error. The real model computes in 16-bit floats, and a batched pass adds up the same numbers in a different order, so the last digits differ. {{< var c04.masks.note >}} That is why "identical" is tested on 32-bit floats, and why "the same tokens" is reported, not promised, for the half-precision model. Leaving out the mask moves the scores by {{< var c04.masks.gap_bad >}}, which is a different computation altogether.
+
+## Static batching
+
+Now add time. Requests arrive when users send them, and something has to decide which of them share a pass. The oldest rule is the one a shuttle bus uses: wait until the seats are full, drive the whole route, and let nobody off until the last stop. In serving terms, collect [B]{.dB} requests, pad them, prefill them together, and decode them together until the longest answer is finished. Then start on the next [B]{.dB}. This is **static batching**: the members of a batch are fixed when it starts.
+
+::: {#fig-c04-static .column-page-right}
+{{< include _generated/panel_c04_static.html >}}
+
+Static batching. The inner function runs one batch to the end. The outer one fills the next batch from the queue.
+:::
+
+1. **Wait for a full batch.** Requests are taken from the queue in the order they came, and the batch cannot start before its last member has arrived. The `max_wait` argument is a time limit on that waiting. Leave it at its default, for ever, for now. It returns a little further on.
+2. **Prefill together.** One pass over the padded rectangle gives every sequence its first token.
+3. **Decode together.** One pass gives every row one more token, including rows whose answer is already complete. Their new tokens are computed and thrown away.
+4. **Until every answer is done.** The loop ends when the longest answer does.
+
+Serving one request at a time is the same code with a batch size of 1, which is how the comparisons below run it.
+
+A tiny example shows where this goes wrong. Four requests enter a batch together and write 12, 4, 7 and 3 tokens. The batch runs for 12 steps, because the longest answer needs 12. Four slots for 12 steps is 4 \* 12 = 48 slot-steps of GPU work. The tokens anybody wanted number 12 + 4 + 7 + 3 = 26. The other 22 slot-steps, nearly half, wrote tokens for sequences that were already finished.
+
+## What static batching wastes
+
+There are three separate kinds of waste in that scheme, and each can be measured. The script runs one static batch of {{< var c04.waste.batch >}} requests on the real model, with prompt and answer lengths drawn the way real traffic looks: mostly short, a few long. A ninth request arrives {{< var c04.waste.late_ms >}} ms after the batch has started.
+
+{{< include _generated/out_c04_waste.html >}}
+
+::: {#fig-c04-static-batch}
+{{< include _generated/fig_c04_static_batch.html >}}
+
+The same batch on a time axis. Each request writes for as long as its answer needs, then sits in the batch until the longest one is done. The latecomer waits outside the whole time. Measured on the {{< var spark.name >}}.
+:::
+
+**Padding.** Every prompt was padded to the longest, {{< var c04.waste.width >}} tokens. Of all the cells in the prefill rectangle, {{< var c04.waste.pad_pct >}}% held filler. Those cells were computed, and worse, they were stored: padding takes a row in the KV cache like any token, and it stays for the life of the batch.
+
+**Slots held by finished sequences.** The batch ran {{< var c04.waste.steps >}} decode steps, set by its one longest answer of {{< var c04.waste.longest >}} tokens. In {{< var c04.waste.dead_pct >}}% of all slot-steps the GPU computed a token for a request that had already finished. In time, the batch lasted {{< var c04.waste.batch_s >}} s, which makes {{< var c04.waste.slot_s >}} slot-seconds, and finished requests sat on {{< var c04.waste.idle_s >}} of them. The grey in @fig-c04-static-batch is that time. In memory, the picture at the last step is starker still: of {{< var c04.waste.cache_mb >}} MB of KV cache, {{< var c04.waste.pad_mb >}} MB was padding and {{< var c04.waste.dead_mb >}} MB belonged to finished sequences, leaving about {{< var c04.waste.useful_mb >}} MB that anyone was still using.
+
+**Arrivals that wait.** The ninth request needed {{< var c04.waste.late_prefill_ms >}} ms of prefill to get its first token. It got that token after {{< var c04.waste.late_wait >}} s. The GPU was not too busy to help it: the first section showed that one more sequence in a pass costs almost nothing, and most of the batch's slots were dead for most of that time. The request waited because of a rule, not because of a shortage.
+
+All three have the same root. A static batch is shaped by its extremes, the longest prompt and the longest answer, and real traffic is made of requests that are nothing like their extremes.
+
+### A first repair: stop waiting for a full batch
+
+The cheapest of the three to attack is the waiting. A bus that will not leave until every seat is taken can sit at the stop all night. So give it a timetable: leave when full, or after a fixed delay, whichever comes first. In serving this is **dynamic batching**. The batch opens a **wait window** when its first request is ready, and when the window closes it starts with whoever has arrived, even if that is one request. It is the `max_wait` argument in @fig-c04-static, and nothing else in the code changes.
+
+The window is a small dial of its own. A long window gives fuller batches and makes the first arrival wait longer. A short one starts quickly with a batch that is mostly empty. Either way the repair is partial. Once the batch has started it is as closed as before: its padding is fixed by its longest prompt, its finished rows are computed to the end, and a request that arrives one millisecond after the window closes still waits for the whole batch. Dynamic batching suits models whose requests all take one pass, such as an image classifier. For a model that takes a different number of passes for every request, the measurements later in this chapter show how little it changes.
+
+## Continuous batching
+
+The fix is to stop treating a batch as a fixed group. A pass through the model has no memory of who was in the previous pass. Nothing in the mathematics requires step 40 to carry the same sequences as step 39. So decide the batch again before every step: a sequence that has finished leaves at once, and a request that is waiting takes the free slot at once. This is **continuous batching**. It is also called **iteration-level scheduling**, because the scheduling decision is made at every iteration of the decode loop, not once per batch.
+
+The bus becomes a ski lift. The chairs never stop. Whenever a chair comes round empty, the next person in the queue sits down, and each rider gets off at their own stop.
+
+::: {#fig-c04-continuous .column-page-right}
+{{< include _generated/panel_c04_continuous.html >}}
+
+Continuous batching as a loop. Every time round, sequences may join, everybody in the batch gets one token, and finished sequences leave.
+:::
+
+1. **Admit.** Count the free slots and take that many requests from the queue, if they have arrived.
+2. **Prefill the newcomers.** Their prompts go through the model in a pass of their own, padded only to the longest among them, and each gets its first token straight away.
+3. **Join.** Their rows are stacked under the rows of the running batch.
+4. **Decode.** One pass, one new token for every sequence that is in.
+5. **Leave.** Any sequence that just wrote its last token is removed before the next step.
+
+Steps 3 and 5 are where the work is. The running batch and the newcomers are two rectangles of different widths, each with a KV cache in every layer. To join them, the narrower one is widened with zeros on the left and its mask with zeros to match, and then the rows are stacked.
+
+{{< include _generated/code_c04_join.html >}}
+
+Leaving is the reverse. Selecting the surviving rows drops the finished sequence's keys and values, and its memory is free. If the sequence that left was the longest, the columns on the left are now padding for everyone who remains, so they are cut off too.
+
+{{< include _generated/code_c04_keep_rows.html >}}
+
+Neither function changes a single real key or value. They only move rows and columns. That is why a sequence still writes exactly the tokens it writes alone, however many neighbours come and go around it.
+
+One honest limitation of this small scheduler: while the newcomers' prompts are being read in step 2, the sequences already in the batch are not decoding. They pause for one pass. Production engines shrink that pause by building **mixed batches**, in which one pass carries the prompt tokens of newcomers and the single decode tokens of everyone else, and by feeding a long prompt in pieces. The scheduling idea is unchanged, and the pause is worth keeping visible here, because it shows up in the measurements.
+
+Mixed batches are also the reason a real engine has two limits where this one has a single number. The first is a **concurrency cap**: how many sequences may be in the batch at once, which is `max_batch` here. The second is a **token budget** for each pass. A sequence that is decoding adds one token to a pass, and a newcomer with a 2,000-token prompt adds 2,000, so counting sequences says little about how long the pass will take. Counting tokens does. With a budget of, say, 4,096 tokens a pass, the scheduler first gives every decoding sequence its one token and then spends what is left on prompts. The cap protects memory and each user's speed. The budget protects the length of a step.
+
+To watch the scheduler work, the next script gives both policies the same {{< var c04.tl.requests >}} small requests and {{< var c04.tl.slots >}} slots, and uses a clock that counts passes through the model instead of seconds, so the schedule can be printed exactly.
+
+{{< include _generated/out_c04_timeline.html >}}
+
+::: {#fig-c04-slots}
+{{< include _generated/anim_c04_slots.html >}}
+
+The two printed timelines, pass by pass. One row per slot, one column per pass through the model. Requests A to D are the worked example from the previous section.
+:::
+
+In the static rows, the first batch is the worked example from earlier: D is done after 3 passes and its slot fills with crosses until A finishes on pass 12, while E, F, G and H, who arrived long before, stand in the queue. In the continuous rows, E is in D's slot on the very next pass. The dashes are the pauses for a newcomer's prefill: a real cost, {{< var c04.tl.cont_stalled >}} slot-steps here, and far smaller than the {{< var c04.tl.static_dead >}} slot-steps static batching spent on finished rows.
+
+The totals: {{< var c04.tl.tokens >}} tokens took static batching {{< var c04.tl.static_passes >}} passes and continuous batching {{< var c04.tl.cont_passes >}}. The larger difference is for the users. A request waited {{< var c04.tl.static_wait >}} passes on average for its first token under static batching and {{< var c04.tl.cont_wait >}} under continuous. And on the real model, {{< var c04.tl.same >}} of the {{< var c04.tl.requests >}} requests wrote exactly the tokens they write alone.
+
+## The same workload, four ways
+
+A drawn schedule with ten requests is a demonstration. For a measurement, the last experiment replays a workload in real time: {{< var c04.replay.spark.requests >}} requests arriving at random moments over about {{< var c04.replay.spark.span >}} seconds, {{< var c04.replay.spark.rate >}} per second on average, with prompts and answers of mixed lengths and {{< var c04.replay.spark.tokens >}} tokens to write in total. The identical requests, with identical arrival times, are served four ways: one at a time, in static batches of {{< var c04.replay.spark.batch >}}, in dynamic batches of up to {{< var c04.replay.spark.batch >}} with a wait window of {{< var c04.replay.spark.wait_ms >}} ms, and with continuous batching limited to {{< var c04.replay.spark.batch >}} slots.
+
+Three numbers are reported, the same three @sec-intro introduced. Throughput is output tokens per second over the whole replay. Time to first token (TTFT) runs from the moment a request arrives, so it includes any time spent queueing. Time per output token (TPOT) is the gap between a request's consecutive tokens. For both latencies the script prints the mean and the 99th percentile, the value that only the unluckiest one in a hundred exceeds. A service is judged by that tail at least as much as by its mean.
+
+{{< include _generated/out_c04_replay.html >}}
+
+::: {#fig-c04-throughput}
+{{< include _generated/fig_c04_replay_throughput.html >}}
+
+Throughput for the same {{< var c04.replay.spark.requests >}} requests. Measured on the {{< var spark.name >}}.
+:::
+
+::: {#fig-c04-ttft}
+{{< include _generated/fig_c04_replay_ttft.html >}}
+
+Mean time to first token for the same requests, queueing included.
+:::
+
+**One at a time** is hopeless under this load, and it is worth seeing why. Requests arrive faster than they can be served singly, so the queue grows for the whole replay. The mean wait for a first token was {{< var c04.replay.spark.one.ttft >}} s. Once a request reaches the front it is served briskly, at {{< var c04.replay.spark.one.tpot >}} ms per token. The GPU was never slow. It was simply busy with one person.
+
+**Static batching** wrote {{< var c04.replay.spark.static_vs_one >}} times the tokens per second, and brought the mean TTFT down to {{< var c04.replay.spark.static.ttft >}} s. But look at its last line: only {{< var c04.replay.spark.static.slot_use >}}% of the slot-steps it computed wrote a token anyone wanted. The rest were finished rows. And a first token still takes seconds, because every request waits for a batch to fill and usually for the previous batch to end.
+
+**Dynamic batching** is the same machine with the wait window added, and its line is the measurement promised earlier. Its first batch started with {{< var c04.replay.spark.dyn_first >}} of {{< var c04.replay.spark.batch >}} slots filled instead of waiting for all of them. Over the whole replay it reached {{< var c04.replay.spark.dyn.tps >}} tokens per second with a mean TTFT of {{< var c04.replay.spark.dyn.ttft >}} s, against {{< var c04.replay.spark.static.tps >}} and {{< var c04.replay.spark.static.ttft >}} s for static batching. Under this load the window matters little, because the server is busy and by the time one batch ends the next one's members are usually waiting already. What holds a request up is the batch in front of it, and the window does nothing about that.
+
+**Continuous batching** changed the experience completely. Mean TTFT was {{< var c04.replay.spark.cont.ttft >}} s and even the 99th percentile was {{< var c04.replay.spark.cont.ttft_p99 >}} s: a request arrives, finds a free slot, and is prefilled on the next pass. Throughput was {{< var c04.replay.spark.cont_vs_one >}} times that of one at a time. That figure understates what the scheduler can do, because here it was limited by the traffic and not by the GPU: the replay ended {{< var c04.replay.spark.cont.after_last >}} s after the last request arrived, and its slots were occupied only {{< var c04.replay.spark.cont.slot_use >}}% of the time for want of requests to put in them.
+
+Now the price, in the lines for time per output token. The mean rises only a little, from {{< var c04.replay.spark.one.tpot >}} ms alone to {{< var c04.replay.spark.cont.tpot >}} ms under continuous batching, as the first section predicted for batches of this size. The tail moves more. Under continuous batching the 99th percentile gap was {{< var c04.replay.spark.cont.tpot_p99 >}} ms, {{< var c04.replay.spark.tail_ratio >}} times its mean. Those long gaps are the pauses from the previous section: every time a newcomer's prompt is read, everyone already writing misses a beat. A user sees it as a brief stutter in the stream.
+
+One more thing shows in the log of that run. The number of sequences in the batch was not steady: it ranged from {{< var c04.replay.spark.cont_batch_min >}} to {{< var c04.replay.spark.cont_batch_max >}} and averaged {{< var c04.replay.spark.cont_batch_mean >}}. Arrivals come in clumps, and requests that start together and are of similar length finish together, so the batch tends to fill and empty in **waves**. Each crest is a moment of slow tokens for everyone and each trough is a moment of idle hardware. A scheduler cannot remove the waves, since they come from the traffic, but they are a reason to judge a server by its tail and not by its average.
+
+The same replay on the other machine tells the same story with different constants.
+
+| | {{< var spark.name >}} tokens/s | TTFT mean | TPOT mean | TPOT p99 | {{< var a100.name >}} tokens/s | TTFT mean | TPOT mean | TPOT p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| One at a time | {{< var c04.replay.spark.one.tps >}} | {{< var c04.replay.spark.one.ttft >}} s | {{< var c04.replay.spark.one.tpot >}} ms | {{< var c04.replay.spark.one.tpot_p99 >}} ms | {{< var c04.replay.a100.one.tps >}} | {{< var c04.replay.a100.one.ttft >}} s | {{< var c04.replay.a100.one.tpot >}} ms | {{< var c04.replay.a100.one.tpot_p99 >}} ms |
+| Static, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.spark.static.tps >}} | {{< var c04.replay.spark.static.ttft >}} s | {{< var c04.replay.spark.static.tpot >}} ms | {{< var c04.replay.spark.static.tpot_p99 >}} ms | {{< var c04.replay.a100.static.tps >}} | {{< var c04.replay.a100.static.ttft >}} s | {{< var c04.replay.a100.static.tpot >}} ms | {{< var c04.replay.a100.static.tpot_p99 >}} ms |
+| Dynamic, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.spark.dyn.tps >}} | {{< var c04.replay.spark.dyn.ttft >}} s | {{< var c04.replay.spark.dyn.tpot >}} ms | {{< var c04.replay.spark.dyn.tpot_p99 >}} ms | {{< var c04.replay.a100.dyn.tps >}} | {{< var c04.replay.a100.dyn.ttft >}} s | {{< var c04.replay.a100.dyn.tpot >}} ms | {{< var c04.replay.a100.dyn.tpot_p99 >}} ms |
+| Continuous, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.spark.cont.tps >}} | {{< var c04.replay.spark.cont.ttft >}} s | {{< var c04.replay.spark.cont.tpot >}} ms | {{< var c04.replay.spark.cont.tpot_p99 >}} ms | {{< var c04.replay.a100.cont.tps >}} | {{< var c04.replay.a100.cont.ttft >}} s | {{< var c04.replay.a100.cont.tpot >}} ms | {{< var c04.replay.a100.cont.tpot_p99 >}} ms |
+
+## What each user pays as the batch grows
+
+If eight slots are good, why not eighty? The batch limit is a dial, and turning it up has a cost on each of the two things the first section flagged: speed for each user, and memory.
+
+To see the dial clearly the GPU has to be kept full, so the last script drops the arrival times. A burst of {{< var c04.size.requests >}} requests is waiting at time zero, and continuous batching serves it with limits from {{< var c04.size.lo >}} to {{< var c04.size.hi >}}.
+
+{{< include _generated/out_c04_size.html >}}
+
+::: {#fig-c04-tpot}
+{{< include _generated/fig_c04_price_tpot.html >}}
+
+The gap between one user's tokens, as more users share each pass. Measured on the {{< var spark.name >}}.
+:::
+
+Going from a limit of {{< var c04.size.lo >}} to {{< var c04.size.hi >}} raised throughput from {{< var c04.size.tps_lo >}} to {{< var c04.size.tps_hi >}} tokens per second, and because the queue drained faster, the mean wait for a first token fell from {{< var c04.size.ttft_lo >}} s to {{< var c04.size.ttft_hi >}} s. The operator and the people in the queue are both better off.
+
+The people already being served are not. Each user's tokens came {{< var c04.size.tpot_lo >}} ms apart at the small limit and {{< var c04.size.tpot_hi >}} ms apart at the large one, {{< var c04.size.tpot_ratio >}} times slower. Part of that is the longer step measured at the start of the chapter. The rest is specific to a busy scheduler: with more sequences in the batch, somebody finishes and somebody joins on almost every step, so there are more pauses for prefill and more rows of cache to move. This is the trade from @sec-intro made concrete. A larger batch buys throughput and a shorter queue, and every user in the batch pays for it in TPOT. It is tempting to think of batch size as free speed, and the first measurement of the chapter shows why that is wrong. Going from 32 to {{< var c04.b_max >}} sequences in a bare decode step added {{< var c04.knee_tps_pct >}}% to throughput and {{< var c04.knee_step_pct >}}% to the time of every step. Once the GPU has real arithmetic to do, each further sequence is paid for almost in full by everyone already there: the operator gains a little and every user loses a lot. Where to set the dial depends on the product: a chat that must feel instant wants a small limit, and an overnight job that summarises a million documents wants the largest one that fits.
+
+"Fits" is the other cost.
+
+::: {#fig-c04-memory}
+{{< include _generated/fig_c04_price_memory.html >}}
+
+The largest KV cache held at any moment during the burst. Each sequence in the batch brings its own.
+:::
+
+@sec-kv showed that a conversation's cache cannot be shared: it costs {{< var mem.per_token_kb >}} KB for every token of every sequence. A batch of [B]{.dB} sequences therefore holds [B]{.dB} caches at once, and the peak grew from {{< var c04.size.cache_lo >}} MB to {{< var c04.size.cache_hi >}} MB across the sweep. These requests are short. With contexts of thousands of tokens the same curve reaches the memory of the machine, and at that point the formula from @sec-kv for how many users fit is, quite literally, the largest batch that can run.
+
+The last line for each limit adds a warning about the rectangle itself. At the peak with a limit of {{< var c04.size.hi >}}, {{< var c04.size.pad_hi >}}% of the cache was padding: every sequence is stored as wide as the longest one in the batch. Continuous batching fixed the waste in time and left this waste in memory.
+
+There is a second memory problem hiding behind the first. Suppose each sequence kept its cache in one contiguous slab of its own, sized for the longest answer it might write. Sequences join and leave all the time, so the slabs they free are holes of assorted sizes scattered through memory. Before long a newcomer cannot be admitted although the free bytes, added up, would hold it several times over. That is **fragmentation**, and continuous batching, which churns its membership at every step, provokes it faster than any other policy. The standard answer is to give up contiguous storage: cut memory into small blocks of one fixed size and hand them to a sequence one at a time as it grows. A freed block fits any sequence, so nothing fragments, and a sequence never holds more than it has used, so the padding goes too. Continuous batching in production depends on that kind of memory manager.
+
+The same idea removes padding from the computation. Nothing forces a pass to be a rectangle except the convenience of a tensor. The four prompts of 7, 3, 5 and 2 tokens can be laid end to end as one flat list of 17 tokens, with a note of where each sequence starts: offsets 0, 7, 10 and 15. Every layer except attention treats tokens one by one and does not care which sequence a token belongs to. Attention only needs the offsets, to let each token look at its own sequence and no other. Such a **ragged batch** computes 17 positions where the padded rectangle computes 4 \* 7 = 28. It needs an attention routine written for it, which is why this chapter stayed with the rectangle, and it is how serving engines form their passes.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="Why is the padding put on the left of each prompt?"}
+So that every row ends in the same column. The next token of each sequence is read from the last column, and each decode step adds one column to every row and one row to every sequence's cache. With padding on the right, each sequence's newest token would sit in a different place.
+:::
+
+::: {.callout-note collapse="true" title="A static batch holds answers of 10, 10, 10 and 200 tokens. What share of its decode work is wasted?"}
+The batch runs for 200 steps with 4 slots, which is 800 slot-steps. The answers need 230. The other 570, about 71%, compute tokens for sequences that have already finished. One long answer sets the cost for everyone.
+:::
+
+::: {.callout-note collapse="true" title="Under continuous batching, what does a user who is already receiving tokens notice when a new request joins?"}
+A slightly longer gap before their next token, because the newcomer's prompt has to be read. After that their tokens arrive a little further apart than before, because the batch is one larger. The text itself is unchanged.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: batching is free, because the GPU was idle anyway."}
+The spare capacity is real, but two things are paid. Every user's tokens arrive more slowly as the batch grows, and the tail gets worse faster than the mean. And every sequence in the batch holds its own KV cache, so memory grows in proportion to the batch and eventually sets its limit.
+:::
+
+## What to remember
+
+- A decode step is mostly fixed cost, so a pass that carries many sequences takes little longer than a pass that carries one. Batching turns that into throughput.
+- A batch is a rectangle. Prompts are padded on the left, a mask hides the padding, positions count real tokens, and a correctly masked sequence writes exactly what it writes alone.
+- Static batching is shaped by its longest prompt and longest answer. It wastes padding, keeps computing finished sequences, and makes new arrivals wait for the whole batch. A wait window (dynamic batching) shortens only the wait for the batch to fill.
+- Continuous batching decides the batch again at every decode step: finished sequences leave and waiting ones join. It removes the dead slots and cuts the wait for a first token from seconds to one pass.
+- A larger batch means more tokens per second and a shorter queue, slower tokens for each user, and one more KV cache in memory for every sequence. Engines cap both the sequences in a batch and the tokens in a pass.
+- The rectangle is a convenience. Flat, padding-free passes and block-by-block cache memory remove its waste, and block memory is what keeps continuous batching from fragmenting.

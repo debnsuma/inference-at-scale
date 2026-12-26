@@ -72,7 +72,7 @@ $$\text{time for an answer} = \text{TTFT} + (\text{output tokens} - 1) * \text{T
 This small formula explains why different uses of the same model feel so different. Ask for a long essay and the second term takes over: at the pace measured above, a 500-token answer would take about {{< var spark.ch1.long_s >}} seconds, and nearly all of it is decode. Paste in a long report and ask for a one-word verdict, and the first term is all that matters. Which of the two numbers deserves attention depends entirely on what the model is being used for, and a system tuned for one can be poor at the other.
 
 ::: {.callout-note title="Timing a GPU correctly"}
-There is a trap in measuring any of this. A call to the GPU returns as soon as the work has been *queued*, not when it is done. A clock read straight after the call would report almost nothing. To time GPU work, wait for the GPU to finish before reading the clock, at the start of the timed block and again at the end. Every measurement in this book goes through this helper, which does exactly that.
+There is a trap in measuring any of this. A call to the GPU returns as soon as the work has been *queued*, not when it is done. A clock read straight after the call would report almost nothing. To time GPU work, wait for the GPU to finish before reading the clock, at the start of the timed block and again at the end. Every script in this book that reads a clock does it through three lines like these.
 
 {{< include _generated/code_timer.html >}}
 :::
@@ -91,7 +91,7 @@ The way to find out is to make the prompt much longer and time both phases again
 Prefill time grows with the prompt. The time of one decode step barely moves. Measured on the {{< var spark.name >}}.
 :::
 
-Look at the two "rate" columns of the output. During prefill the model gets through thousands of tokens every second. During decode it produces a few dozen. It is the same model on the same GPU, and the difference is a factor of several hundred. Prefill and decode are best thought of as two different workloads that happen to share a model.
+Look at the two rates the output gives for each prompt, in tokens per second. During prefill the model gets through thousands of tokens every second. During decode it produces a few dozen. It is the same model on the same GPU, and the difference is a factor of several hundred. Prefill and decode are best thought of as two different workloads that happen to share a model.
 
 The reason is in how the work can be arranged.
 
@@ -115,7 +115,7 @@ Four pressures on one GPU. Improving one usually costs another.
 
 - **Latency.** Each user wants a short TTFT and a short TPOT. From where they sit, nothing else exists.
 - **Throughput.** The operator wants as many tokens per second out of each GPU as possible, added up over everyone using it. Throughput is what the service as a whole can deliver.
-- **Memory.** Every conversation in progress holds memory on the GPU for as long as it lasts. As the next chapter shows, this memory usually runs out long before the GPU's computing power does.
+- **Memory.** Every conversation in progress holds memory on the GPU for as long as it lasts. As @sec-kv shows, this memory usually runs out long before the GPU's computing power does.
 - **Cost.** A GPU costs the same for every hour it is switched on, whether it is serving one person or five hundred. The more useful work each hour produces, the cheaper each answer becomes.
 
 These goals collide. Serving many users in the same pass raises throughput and lowers the cost of each answer, but each of those users now shares the GPU with the others, so their tokens arrive a little more slowly, and all of their conversations hold memory at the same time. Push throughput too hard and latency suffers. Protect latency too carefully and expensive hardware sits idle.

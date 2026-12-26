@@ -1,0 +1,8 @@
+line-length = 100
+
+[lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[lint.per-file-ignores]
+# The book tools build SVG and HTML strings, which do not wrap well.
+"bookkit/*" = ["E501"]

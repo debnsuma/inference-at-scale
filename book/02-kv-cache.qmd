@@ -152,7 +152,7 @@ Counting positions in a toy model is a prediction. Now measure the real thing. T
 Without the cache, each token costs more the longer the context is. With it, the cost stays nearly flat. Measured on the {{< var spark.name >}}.
 :::
 
-Read the "no cache" column from top to bottom. Every time the context doubles, the time for one token roughly doubles too. At 8,192 tokens each new token takes most of a second, which would make a chat unusable. The "with cache" column barely moves. This is the flat decode line that looked so puzzling at the end of the previous chapter. The final column confirms that both ways produced the same text.
+Read the "without the cache" lines from top to bottom. Every time the context doubles, the time for one token roughly doubles too. At 8,192 tokens each new token takes most of a second, which would make a chat unusable. The "with the cache" lines barely move. This is the flat decode line that looked so puzzling at the end of the previous chapter. The final column confirms that both ways produced the same text.
 
 The same script on a much larger GPU tells a slightly different story, and the difference is instructive.
 
@@ -202,7 +202,7 @@ A formula is a claim about the world, and claims should be tested. The next scri
 
 {{< include _generated/out_memory.html >}}
 
-The two columns agree exactly, and the script would have stopped with an error if they had differed by a single byte. The last column shows the shape of one layer's keys, and every number in it appears in the formula: {{< var mem.kv_heads >}} key and value heads, [S]{.dS} tokens, and {{< var mem.head_dim >}} values per head. Each token costs {{< var mem.per_token_kb >}} KB.
+The measured size and the size from the formula agree exactly, and the script would have stopped with an error if they had differed by a single byte. The end of each line shows the shape of one layer's keys, and every number in it appears in the formula: {{< var mem.kv_heads >}} key and value heads, [S]{.dS} tokens, and {{< var mem.head_dim >}} values per head. Each token costs {{< var mem.per_token_kb >}} KB.
 
 That sounds small. Here is the same formula applied to the published sizes of several other models.
 

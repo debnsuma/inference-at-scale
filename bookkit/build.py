@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-from bookkit import charts, figures
+from bookkit import charts, figures, results_root
 from bookkit.anim import player
 from bookkit.listing import listing, panel, terminal
 from bookkit.svg import Fig
@@ -29,9 +29,9 @@ PRIMARY = "spark"  # the machine whose runs the charts show
 
 
 def result(machine: str, chapter: str, name: str) -> dict:
-    path = ROOT / "results" / MACHINES[machine][0] / chapter / f"{name}.json"
+    path = results_root() / MACHINES[machine][0] / chapter / f"{name}.json"
     if not path.exists():
-        raise SystemExit(f"missing result {path.relative_to(ROOT)}: run `make run` on that machine")
+        raise SystemExit(f"missing result {path}: run `make run` on that machine")
     return json.loads(path.read_text())
 
 
@@ -46,10 +46,10 @@ def variables() -> dict:
         pf = result(m, "01-introduction", "02_prefill_vs_decode")
         kv = result(m, "02-kv-cache", "03_latency_benchmark")
         cap = result(m, "02-kv-cache", "05_serving_capacity")
-        env = first["env"]
+        env = json.loads((results_root() / MACHINES[m][0] / "machine.json").read_text())
         v[m] = {
             "name": pretty, "gpu": env["gpu"], "memory_gb": f"{env['memory_gb']:.0f}",
-            "torch": env["torch"].split("+")[0], "transformers": env["transformers"],
+            "torch": env["torch"].split("+")[0],
             "ch1": {"ttft": ms(first["ttft_ms"]), "tpot": ms(first["tpot_ms"]),
                     "tps": f"{1000 / first['tpot_ms']:.0f}", "prompt_tokens": first["prompt_tokens"],
                     "output_tokens": first["output_tokens"], "total": ms(sum(first["token_ms"])),
@@ -176,15 +176,15 @@ OUTPUTS = {
 LISTINGS = {
     "formula_bytes": ("code/02-kv-cache/tiny_gpt.py", "formula_bytes"),
     "measure_cache": ("code/02-kv-cache/04_cache_memory.py", ("for S in [", "assert measured")),
-    "timer": ("ias/__init__.py", ("class timer:", "self.ms = ")),
+    "timer": ("code/01-introduction/02_prefill_vs_decode.py", ("def now():", "return time.perf_counter()")),
 }
 
 
 def output(machine: str, chapter: str, script: str, clip=None, command: str = "") -> str:
     """The saved output of one script on one machine, as a terminal card."""
-    path = ROOT / "results" / MACHINES[machine][0] / chapter / f"{script}.txt"
+    path = results_root() / MACHINES[machine][0] / chapter / f"{script}.txt"
     if not path.exists():
-        raise SystemExit(f"missing output {path.relative_to(ROOT)}: run `make run` on that machine")
+        raise SystemExit(f"missing output {path}: run `make run` on that machine")
     command = command or f"uv run python code/{chapter}/{script}.py"
     return terminal(command, path.read_text(), f"on the {MACHINES[machine][1]}", clip)
 

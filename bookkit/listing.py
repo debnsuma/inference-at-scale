@@ -5,14 +5,12 @@ from __future__ import annotations
 import ast
 import re
 from html import escape
-from pathlib import Path
 
 from pygments.lexers import PythonLexer
 from pygments.token import Comment, Keyword, Name, Number, Operator, String
 
+from bookkit import shown, source_file
 from bookkit.theme import DIMS
-
-ROOT = Path(__file__).resolve().parent.parent
 
 
 class ListingError(Exception):
@@ -21,7 +19,7 @@ class ListingError(Exception):
 
 def find_scope(path: str, scope) -> tuple[int, int]:
     """First and last line (1-based) of a function, a Class.method, or a (start, end) text pair."""
-    lines = (ROOT / path).read_text().splitlines()
+    lines = source_file(path).read_text().splitlines()
     if isinstance(scope, tuple):
         try:
             a = next(i for i, text in enumerate(lines) if scope[0] in text)
@@ -102,7 +100,7 @@ def highlight(code: str) -> list[str]:
 def listing(path: str, scope, steps: dict[int, list[str]] | None = None) -> str:
     """HTML for one listing. `steps` maps a figure block number to text that marks its lines."""
     first, last = find_scope(path, scope)
-    source = (ROOT / path).read_text().splitlines()[first - 1:last]
+    source = source_file(path).read_text().splitlines()[first - 1:last]
     indent = min(len(s) - len(s.lstrip()) for s in source if s.strip())
     source = [s[indent:] for s in source]
     marked = []
@@ -124,7 +122,7 @@ def listing(path: str, scope, steps: dict[int, list[str]] | None = None) -> str:
                     f'<span class="ias-ln">{first + offset}</span>{tag}'
                     f'<span class="ias-src">{html_line or " "}</span></div>')
     name = scope if isinstance(scope, str) else f"lines {first} to {last}"
-    return (f'<div class="ias-card ias-code"><div class="ias-cap"><span>{escape(path)}</span>'
+    return (f'<div class="ias-card ias-code"><div class="ias-cap"><span>{escape(shown(path))}</span>'
             f'<span class="ias-scope">{escape(name)}</span></div>'
             f'<div class="ias-listing">{"".join(rows)}</div></div>')
 
@@ -150,5 +148,5 @@ def terminal(command: str, output: str, where: str, clip: tuple[str, str] | None
             raise ListingError(f"{command}: output has no line with {clip!r}") from None
         lines = lines[a:b + 1]
     body = escape("\n".join(lines))
-    return (f'<div class="ias-card ias-term"><div class="ias-cap"><span>$ {escape(command)}</span>'
+    return (f'<div class="ias-card ias-term"><div class="ias-cap"><span>$ {escape(shown(command))}</span>'
             f'<span class="ias-scope">{escape(where)}</span></div><pre>{body}</pre></div>')
