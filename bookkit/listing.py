@@ -132,6 +132,7 @@ def listing(path: str, scope, steps: dict[int, list[str]] | None = None) -> str:
 def panel(figure_svg: str, path: str, scope, steps: dict[int, list[str]], layout="") -> str:
     """A figure and its code side by side. Selecting a block highlights its lines, and back."""
     cls = f"ias-panel {layout}".strip()
-    return (f'<div class="{cls}"><div class="ias-card ias-fig">{figure_svg}</div>'
-            f'{listing(path, scope, steps)}</div>'
-            '<p class="ias-hint">Select a numbered block or a line of code to see its counterpart.</p>')
+    # Anything the reader is asked to do goes above the figure. The caption stays below it.
+    return ('<p class="ias-hint">Select a numbered block or a line of code to see its counterpart.</p>'
+            f'<div class="{cls}"><div class="ias-card ias-fig">{figure_svg}</div>'
+            f'{listing(path, scope, steps)}</div>')

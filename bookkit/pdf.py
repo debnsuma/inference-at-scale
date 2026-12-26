@@ -4,7 +4,9 @@
 
 The chapters are joined into a single print page (title, contents, then every chapter) and
 printed with a headless Chrome, so the PDF keeps the fonts, the colours and the vector figures
-of the site. Chapter and section headings become the PDF's bookmarks.
+of the site. It is printed twice: the first pass shows which page each chapter and section
+lands on, and the second pass writes those page numbers into the contents. Every contents
+entry is a link, pages are numbered, and headings become the PDF's bookmarks.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from html import escape, unescape
 from pathlib import Path
 
 import yaml
+from pypdf import PdfReader
 
 MAIN = re.compile(r"<main[^>]*>(.*)</main>", re.S)
 HEAD = re.compile(r"<head>(.*?)</head>", re.S)
@@ -28,7 +31,10 @@ CHROMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browse
            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
 
 PRINT_CSS = """
-@page { size: A4; margin: 16mm 15mm 18mm; }
+@page { size: A4; margin: 18mm 15mm 20mm;
+  @top-center { content: "BOOK_TITLE"; font-family: "JetBrains Mono", monospace; font-size: 7.5pt; color: #5E5E5A; }
+  @bottom-center { content: counter(page); font-family: "JetBrains Mono", monospace; font-size: 8.5pt; color: #111; } }
+@page :first { @top-center { content: none; } @bottom-center { content: none; } }
 html, body { background: #fff !important; zoom: 1 !important; font-size: 10.5pt; }
 body { max-width: none; margin: 0; padding: 0; }
 .ias-hint, .quarto-title-meta, .nav-page, #quarto-search { display: none !important; }
@@ -53,9 +59,12 @@ table { font-size: 8.5pt; width: 100%; display: table; white-space: normal; }
 .pdf-title .by { font-family: var(--font-mono); font-size: 11pt; border-left: 5px solid var(--accent); padding-left: 0.8rem; }
 .pdf-contents { break-before: page; }
 .pdf-contents h1 { font-family: var(--font-display); font-size: 26pt; font-weight: 800; }
-.pdf-contents a { text-decoration: none; color: var(--ink); }
+.pdf-contents a { text-decoration: none; color: var(--ink); display: flex; align-items: baseline; gap: 0.5rem; }
+.pdf-contents a:hover { background: none; }
+.pdf-contents .dots { flex: 1; border-bottom: 1.5px dotted var(--mute); transform: translateY(-0.25em); }
+.pdf-contents .pg { font-family: var(--font-mono); font-size: 9pt; min-width: 1.6em; text-align: right; }
 .pdf-contents .ch { font-family: var(--font-display); font-weight: 600; font-size: 13pt; margin: 1.1rem 0 0.2rem; }
-.pdf-contents .ch span { font-family: var(--font-mono); color: var(--accent); margin-right: 0.6rem; }
+.pdf-contents .ch .no { font-family: var(--font-mono); color: var(--accent); margin-right: 0.2rem; }
 .pdf-contents ul { list-style: none; margin: 0; padding-left: 1.6rem; border-left: 2px solid var(--ink); }
 .pdf-contents li { font-size: 10pt; line-height: 1.7; }
 """
@@ -84,7 +93,7 @@ def main(book: Path) -> None:
         body = MAIN.search((site / f"{stem}.html").read_text()).group(1)
         # Make every id unique across the joined chapters, and turn links between pages
         # into links inside this one document.
-        body = re.sub(r'\bid="([^"]+)"', rf'id="{stem}--\1"', body)
+        body = re.sub(r'(?<![-\w])id="([^"]+)"', rf'id="{stem}--\1"', body)
         body = re.sub(r'href="#([^"]+)"', rf'href="#{stem}--\1"', body)
         body = re.sub(r'href="\./([\w-]+)\.html#([^"]+)"', r'href="#\1--\2"', body)
         body = re.sub(r'href="\./([\w-]+)\.html"', r'href="#\1--top"', body)
@@ -99,18 +108,23 @@ def main(book: Path) -> None:
         chapters.append(f'<section class="pdf-chapter" id="{stem}--top">'
                         f'<h1><span class="header-section-number">{number}</span> {escape(name)}</h1>'
                         f"{body}</section>")
-        items = "".join(f'<li><a href="#{stem}--{a}">{escape(t)}</a></li>' for a, t in sections)
-        contents.append(f'<div class="ch"><a href="#{stem}--top"><span>{number}</span>{escape(name)}</a></div>'
-                        f"<ul>{items}</ul>")
+        def entry(target: str, label: str) -> str:
+            return (f'<a href="#{target}">{label}<span class="dots"></span>'
+                    f'<span class="pg">{{{{{target}}}}}</span></a>')
 
-    page = (f'<!DOCTYPE html><html lang="en"><head>{head}<style>{PRINT_CSS}</style></head><body>'
+        items = "".join(f"<li>{entry(f'{stem}--{a}', escape(t))}</li>" for a, t in sections)
+        head_label = f'<span class="no">{number}</span>{escape(name)}'
+        contents.append(f'<div class="ch">{entry(f"{stem}--top", head_label)}</div><ul>{items}</ul>')
+
+    css = PRINT_CSS.replace("BOOK_TITLE", config["title"])
+    page = (f'<!DOCTYPE html><html lang="en"><head>{head}<style>{css}</style></head><body>'
             f'<div class="pdf-title"><h1>{escape(config["title"])}</h1>'
             f'<div class="sub">{escape(config.get("subtitle", ""))}</div>'
             f'<div class="by">{escape(config.get("author", ""))}</div></div>'
             f'<div class="pdf-contents"><h1>Contents</h1>{"".join(contents)}</div>'
             f'{"".join(chapters)}</body></html>')
     joined = site / "print.html"
-    joined.write_text(page)
+    slot = re.compile(r"\{\{([\w-]+)\}\}")
 
     out = site / (config["title"].replace(" ", "-") + ".pdf")
     chrome = find_chrome()
@@ -119,12 +133,27 @@ def main(book: Path) -> None:
         if os.environ.get("REQUIRE_PDF"):
             raise SystemExit(message)
         print("warning: " + message)
+        joined.write_text(slot.sub("", page))
         return
-    subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
-                    "--no-pdf-header-footer", "--generate-pdf-document-outline",
-                    "--virtual-time-budget=20000", f"--print-to-pdf={out}", joined.resolve().as_uri()],
-                   check=True, capture_output=True)
-    print(f"wrote {out.relative_to(book.parent)} ({out.stat().st_size / 1e6:.1f} MB)")
+
+    def print_pdf(html: str) -> PdfReader:
+        joined.write_text(html)
+        subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
+                        "--no-pdf-header-footer", "--generate-pdf-document-outline",
+                        "--virtual-time-budget=20000", f"--print-to-pdf={out}",
+                        joined.resolve().as_uri()], check=True, capture_output=True)
+        return PdfReader(out)
+
+    first = print_pdf(slot.sub("00", page))  # pass 1: same layout, placeholder numbers
+    where = {name.lstrip("/"): first.get_destination_page_number(dest) + 1
+             for name, dest in first.named_destinations.items()}
+    missing = [t for t in slot.findall(page) if t not in where]
+    if missing:
+        raise SystemExit(f"the PDF has no destination for {missing[:3]}: contents links would be dead")
+    final = print_pdf(slot.sub(lambda m: str(where[m.group(1)]), page))  # pass 2: real numbers
+    links = sum(len(p.get("/Annots") or []) for p in final.pages[:3])
+    print(f"wrote {out.relative_to(book.parent)}: {len(final.pages)} pages, "
+          f"{len(slot.findall(page))} contents entries, {links} links on the opening pages")
 
 
 if __name__ == "__main__":

@@ -73,7 +73,7 @@ figure.quarto-float figcaption .quarto-float-caption-label, .quarto-float-captio
 .ias-line.active .ias-tag { background: var(--accent); color: var(--ink); }
 .ias-line:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ias-panel.has-active .ias-line:not(.active) { opacity: 0.38; }
-.ias-hint { font-family: var(--font-mono); font-size: 0.75rem; color: var(--mute); margin: 0.9rem 0 0; }
+.ias-hint { font-family: var(--font-mono); font-size: 0.75rem; color: var(--ink); text-align: left; border-left: 3px solid var(--accent); padding-left: 0.7rem; margin: 0 0 0.9rem; }
 .t-kw { color: var(--syn-kw); font-weight: 600; } .t-fn { color: var(--syn-fn); } .t-str { color: var(--syn-str); }
 .t-num { color: var(--syn-num); } .t-com { color: var(--syn-com); font-style: italic; } .t-self { color: var(--syn-self); }
 .ias-code { margin: 0.4rem 6px 1.6rem 0; }
@@ -116,7 +116,7 @@ table td { border-top: 1px solid var(--grid); font-variant-numeric: tabular-nums
 }
 
 /* Large screens: scale the whole page up so it fills the window instead of leaving wide margins. */
-@media (min-width: 1700px) { body { zoom: 1.15; } }
-@media (min-width: 2000px) { body { zoom: 1.32; } }
-@media (min-width: 2400px) { body { zoom: 1.55; } }
-@media (min-width: 3000px) { body { zoom: 1.9; } }
+@media (min-width: 1900px) { body { zoom: 1.08; } }
+@media (min-width: 2300px) { body { zoom: 1.2; } }
+@media (min-width: 2900px) { body { zoom: 1.4; } }
+@media (min-width: 3600px) { body { zoom: 1.7; } }
