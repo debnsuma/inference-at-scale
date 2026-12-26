@@ -20,6 +20,8 @@ These two problems have different cures, and applying the cure for one to the ot
 The four ways to place one model on four GPUs. White cells are weights a GPU holds, dashed outlines are weights that live elsewhere, and marigold marks what crosses a link.
 :::
 
+Most of this chapter needs more than one GPU, so its measurements come from the {{< var a100.name >}}, which has eight GPUs joined by NVLink, a direct GPU to GPU connection. The {{< var spark.name >}} used elsewhere in the book has one GPU. On it the baseline runs as written, and each of the other scripts either runs the part that one GPU can do or says in one line how many GPUs it needs and stops. The text says which, script by script.
+
 @fig-c12-four-ways shows the four choices next to each other. A whole copy of the model can go on every GPU. The stack of layers can be cut into runs, one run per GPU. Every layer can be cut the other way, so that each GPU holds a slice of every matrix. And in one family of models, the layer contains many small sub-networks that can simply be dealt out. The rest of the chapter takes them in that order.
 
 ## The baseline, written out by hand
@@ -44,7 +46,7 @@ Keep three numbers from this run in mind. The weights occupy {{< var c12.weights
 
 The first scheme is the one a supermarket uses when the queue gets long: open another checkout. Each GPU gets a complete copy of the model and its own share of the customers. A copy is called a **replica**. The replicas never speak to each other.
 
-The script starts one process per GPU. Each loads the model and decodes a batch of {{< var c12.rep.batch >}} conversations, and the script adds up what they produce when 1, 2, 4 and all {{< var c12.rep.top >}} run at the same moment.
+The script starts one process per GPU, and needs at least two: on the {{< var spark.name >}} it says so and stops. Each process loads the model and decodes a batch of {{< var c12.rep.batch >}} conversations, and the script adds up what they produce when 1, 2, 4 and all {{< var c12.rep.top >}} run at the same moment.
 
 {{< include _generated/out_c12_replicas.html >}}
 
@@ -82,11 +84,11 @@ One decode step when eight layers are split over four GPUs. Marigold marks the G
 
 Step through @fig-c12-hops and watch the labels under the GPUs. At every moment one GPU is working and the others are waiting. The four GPUs take turns at one job. They do not share it. That observation predicts the measurement before we make it: splitting the layers should save memory on each GPU and should not make a token any faster.
 
-The script first measures the link itself, and then runs the same model split into 1, 2, 4 and 8 runs of layers, which the output calls stages.
+The script first measures the link itself, and then runs the same model split into 1, 2, 4 and 8 runs of layers, which the output calls stages. It too needs at least two GPUs and stops with one line on a machine that has one.
 
 {{< include _generated/out_c12_layer_split.html >}}
 
-The first two lines are the most important in the chapter, so take them slowly. Copying a gigabyte between two GPUs takes {{< var c12.split.copy_gb_ms >}} ms, which is {{< var c12.split.link_gbs >}} GB per second. At that rate one token's vector of {{< var c12.split.hop_kb >}} KB should cross in a few hundredths of a microsecond. It takes {{< var c12.split.copy_us >}} microseconds. The link is a wide motorway with a toll booth at the entrance: once a transfer is under way it is extremely fast, but every transfer, however small, pays a fixed price to get started. **For the small messages of decoding, the number of messages is what costs, not their size.**
+The first two lines are the most important in the chapter, so take them slowly. Copying a gigabyte between two GPUs takes {{< var c12.split.copy_gb_ms >}} ms, which is {{< var c12.split.link_gbs >}} GB per second. At that rate one token's vector of {{< var c12.split.hop_kb >}} KB should cross in well under a tenth of a microsecond. It takes {{< var c12.split.copy_us >}} microseconds. Both figures are the middle one of nine copies. The link is a wide motorway with a toll booth at the entrance: once a transfer is under way it is extremely fast, but every transfer, however small, pays a fixed price to get started. **For the small messages of decoding, the number of messages is what costs, not their size.**
 
 The rest of the output confirms the prediction. With {{< var c12.split.last >}} stages the fullest GPU holds {{< var c12.split.s8.gb >}} GB of weights, down from {{< var c12.split.s1.gb >}} GB, and it would be even less if GPU 0 did not also keep the large table that turns token ids into vectors and scores back into tokens. A step at batch 1 goes from {{< var c12.split.s1.b1 >}} ms to {{< var c12.split.s8.b1 >}} ms. The hops and the small copies that go with them cost about {{< var c12.split.extra_ms >}} ms in total and bought no speed at all.
 
@@ -167,9 +169,9 @@ Here is the script on one GPU, where the all-reduces have nobody to talk to, and
 
 {{< include _generated/out_c12_tp_g8.html >}}
 
-A note on the first run before reading the second. Its {{< var c12.tp.g1.b1.ms >}} ms at batch 1 is more than the {{< var c12.one.b1.ms >}} ms of the baseline script, although both run the whole model on one GPU. This program does a little more inside the timed step: it picks the token there, and it still calls every all-reduce, with nobody to talk to. It is the right baseline for the split runs because it is the same program.
+A note on the first run before reading the second. Its {{< var c12.tp.g1.b1.ms >}} ms at batch 1 is more than the {{< var c12.one.b1.ms >}} ms of the baseline script, although both run the whole model on one GPU. The difference is the all-reduces. This program still calls every one of them, with nobody to talk to, and the line "with the all-reduces switched off" shows what the step costs without them: {{< var c12.tp.g1.alone >}} ms. So {{< var c12.tp.all_reduces >}} calls that move nothing cost {{< var c12.tp.g1.reduce_cost >}} ms. The one-GPU run is still the right baseline for the split runs, because it is the same program.
 
-Now the second and third lines of the eight-GPU run. The split model's scores differ from the unsplit model's by at most {{< var c12.tp.g8.gap >}} on scores as large as 32, and the chosen token is the same. The difference is rounding: the weights are 16-bit numbers, and adding eight parts in a different order rounds differently in the last bits.
+Now the second and third lines of the eight-GPU run. The split model's scores differ from the unsplit model's by at most {{< var c12.tp.g8.gap >}} on scores as large as 32, and the chosen token is the same. The difference is rounding. The model's numbers are 16 bits wide, and a 16-bit number of this kind that lies between 32 and 64 can only move in steps of 0.25. Adding eight parts in a different order rounds differently in the last bit, so the two results end up a step or two apart.
 
 Then the last line. Each GPU holds {{< var c12.tp.g8.weights_gb >}} GB of layer weights where one GPU held {{< var c12.tp.g1.weights_gb >}} GB, and its share of the KV cache is {{< var c12.tp.g8.cache_kb >}} KB per token where the whole cache is {{< var c12.tp.g1.cache_kb >}} KB. A model eight times too large for one GPU would fit.
 
@@ -181,9 +183,9 @@ The KV cache of one conversation, drawn as layers by key and value heads. Each s
 
 @fig-c12-cache-home collects where the cache ends up under the three schemes so far. It always follows the weights that read it: whole with a replica, cut by layers when layers are split, cut by heads when matrices are split.
 
-Then the speed, which holds a surprise. Splitting the model over eight GPUs made a single conversation *slower*: {{< var c12.tp.g8.b1.ms >}} ms per token against {{< var c12.tp.g1.b1.ms >}} ms. The line near the end of the output explains most of it. {{< var c12.tp.all_reduces >}} all-reduces with nothing between them take {{< var c12.tp.g8.floor >}} ms, about {{< var c12.tp.g8.per_reduce_us >}} microseconds each. That is a floor under every decode step, however small. And there was nothing to gain in exchange, because the baseline showed that one token's arithmetic was never the bottleneck. Eight GPUs each did an eighth of almost nothing, and then waited for each other {{< var c12.tp.all_reduces >}} times.
+Then the speed, which holds a surprise. Splitting the model over eight GPUs made a single conversation *slower*: {{< var c12.tp.g8.b1.ms >}} ms per token against {{< var c12.tp.g1.b1.ms >}} ms. Two lines near the end of the output say where the time goes. With the all-reduces switched off, the step takes {{< var c12.tp.g8.alone >}} ms on each GPU, so the {{< var c12.tp.all_reduces >}} all-reduces cost {{< var c12.tp.g8.reduce_cost >}} ms where they stand, about {{< var c12.tp.g8.reduce_cost_us >}} microseconds each. Run back to back with nothing between them, the same {{< var c12.tp.all_reduces >}} take {{< var c12.tp.g8.floor >}} ms, about {{< var c12.tp.g8.per_reduce_us >}} microseconds each. That second figure is a floor, the least an all-reduce can cost on this machine, and in the middle of real work each one costs more than its floor. And there was nothing to gain in exchange, because the baseline showed that one token's arithmetic was never the bottleneck. Eight GPUs each did an eighth of almost nothing, and then waited for each other {{< var c12.tp.all_reduces >}} times.
 
-This is a statement about a small model, and it is worth being precise about why. For a model fifty times larger, a decode step for a single token is real work, because every weight has to be read from memory once per token, the limit @sec-measure measured, and that alone can take tens of milliseconds. Split that across GPUs and each one reads a fraction, so the step gets faster even at batch 1. The floor of the all-reduces is the same in both cases. What changes is how much there is to save above it.
+This is a statement about a small model, and it is worth being precise about why. For a model fifty times larger, a decode step for a single token is real work, because every weight has to be read from memory once per token, the limit @sec-measure measured, and that alone can take tens of milliseconds. Split that across GPUs and each one reads a fraction, so the step gets faster even at batch 1. The cost of the all-reduces is the same in both cases. What changes is how much there is to save above it.
 
 ::: {#fig-c12-tp-decode}
 {{< include _generated/fig_c12_tp_decode.html >}}
@@ -193,16 +195,16 @@ One decode step on one GPU and on eight GPUs with split matrices, as the batch g
 
 @fig-c12-tp-decode shows the other half of the story. As the batch grows, the single GPU runs out of capacity and its step time climbs to {{< var c12.tp.g1.b1024.ms >}} ms at 1,024 conversations. The split model stays nearly flat, because each GPU has an eighth of the arithmetic, and reaches only {{< var c12.tp.g8.b1024.ms >}} ms. At that load the same step is {{< var c12.tp.g8.b1024.gain >}} times faster. The rule is simple to state: splitting the matrices pays when the arithmetic it removes from each GPU is worth more than the all-reduces it adds.
 
-The runs on two and four GPUs fill in the picture. Each column is one batch size, and the last column is the time of the all-reduces alone.
+The runs on two and four GPUs fill in the picture. Each column is one batch size, and the last column is what the all-reduces cost inside a step at batch 1: the step time, less the time of the same step with them switched off.
 
-| GPUs | Batch 1 | Batch 16 | Batch 256 | Batch 1,024 | All-reduces alone |
+| GPUs | Batch 1 | Batch 16 | Batch 256 | Batch 1,024 | All-reduces, batch 1 |
 |---:|---:|---:|---:|---:|---:|
-| 1 | {{< var c12.tp.g1.b1.ms >}} ms | {{< var c12.tp.g1.b16.ms >}} ms | {{< var c12.tp.g1.b256.ms >}} ms | {{< var c12.tp.g1.b1024.ms >}} ms | {{< var c12.tp.g1.floor >}} ms |
-| 2 | {{< var c12.tp.g2.b1.ms >}} ms | {{< var c12.tp.g2.b16.ms >}} ms | {{< var c12.tp.g2.b256.ms >}} ms | {{< var c12.tp.g2.b1024.ms >}} ms | {{< var c12.tp.g2.floor >}} ms |
-| 4 | {{< var c12.tp.g4.b1.ms >}} ms | {{< var c12.tp.g4.b16.ms >}} ms | {{< var c12.tp.g4.b256.ms >}} ms | {{< var c12.tp.g4.b1024.ms >}} ms | {{< var c12.tp.g4.floor >}} ms |
-| 8 | {{< var c12.tp.g8.b1.ms >}} ms | {{< var c12.tp.g8.b16.ms >}} ms | {{< var c12.tp.g8.b256.ms >}} ms | {{< var c12.tp.g8.b1024.ms >}} ms | {{< var c12.tp.g8.floor >}} ms |
+| 1 | {{< var c12.tp.g1.b1.ms >}} ms | {{< var c12.tp.g1.b16.ms >}} ms | {{< var c12.tp.g1.b256.ms >}} ms | {{< var c12.tp.g1.b1024.ms >}} ms | {{< var c12.tp.g1.reduce_cost >}} ms |
+| 2 | {{< var c12.tp.g2.b1.ms >}} ms | {{< var c12.tp.g2.b16.ms >}} ms | {{< var c12.tp.g2.b256.ms >}} ms | {{< var c12.tp.g2.b1024.ms >}} ms | {{< var c12.tp.g2.reduce_cost >}} ms |
+| 4 | {{< var c12.tp.g4.b1.ms >}} ms | {{< var c12.tp.g4.b16.ms >}} ms | {{< var c12.tp.g4.b256.ms >}} ms | {{< var c12.tp.g4.b1024.ms >}} ms | {{< var c12.tp.g4.reduce_cost >}} ms |
+| 8 | {{< var c12.tp.g8.b1.ms >}} ms | {{< var c12.tp.g8.b16.ms >}} ms | {{< var c12.tp.g8.b256.ms >}} ms | {{< var c12.tp.g8.b1024.ms >}} ms | {{< var c12.tp.g8.reduce_cost >}} ms |
 
-Read down the first column and then down the fourth. At batch 1 every split is a little slower than no split. At 1,024 every doubling of the GPUs takes a large bite out of the step. The all-reduces cost about the same whether two GPUs or eight take part, so on a fast link the price of this scheme is set by the number of layers, not by the number of GPUs.
+Read down the first column and then down the fourth. At batch 1 every split is a little slower than no split. At 1,024 every doubling of the GPUs takes a large bite out of the step. The last column grows only slowly, from {{< var c12.tp.g2.reduce_cost >}} ms with two GPUs to {{< var c12.tp.g8.reduce_cost >}} ms with eight, so on a fast link the price of this scheme is set far more by the number of layers than by the number of GPUs.
 
 Prefill is the friendliest case, since it is one pass with a great deal of arithmetic and still only {{< var c12.tp.all_reduces >}} all-reduces. Each all-reduce is now large, {{< var c12.tp.prefill_mb >}} MB for a prompt of {{< var c12.tp.prefill_tokens >}} tokens, which is where a fast link earns its keep.
 
@@ -216,13 +218,13 @@ Prefill falls from {{< var c12.tp.g1.prefill >}} ms on one GPU to {{< var c12.tp
 
 One comparison remains, and it is the one to remember when choosing. The eight-way split at 1,024 conversations produced {{< var c12.tp.g8.b1024.tps >}} tokens per second, with a step every {{< var c12.tp.g8.b1024.ms >}} ms. Eight replicas with {{< var c12.rep.batch >}} conversations each, which is the same 1,024 conversations on the same eight GPUs, produced {{< var c12.rep.r8.tps >}}, with a step every {{< var c12.rep.r8.slow >}} ms. When a model fits on one GPU, replicas do at least as well, and they do it with no communication, no divisibility rule and no shared fate: if one replica fails, seven keep serving, while a split model stops entirely. The split earns its complexity when the model does not fit, or when a single long pass has to be faster.
 
-On a machine with one GPU the script says so and stops:
+The one-GPU run of this script works on any machine with a GPU. Asked for more GPUs than the machine has, as here on the {{< var spark.name >}}, the script says so and stops:
 
 {{< include _generated/out_c12_spark_tp.html >}}
 
 ## Experts on different GPUs
 
-The fourth scheme applies only to one family of models, but an important one, and it is known as **expert parallelism**. In a **mixture-of-experts** model the single large MLP of a layer is replaced by many smaller ones, called **experts**. A small **router** scores the experts for each token, and the token's vector is sent through only the best few of them, $K$ out of $E$. The outputs are blended using the router's scores. Such a model has a great many weights, since all the experts must be stored, but does little arithmetic per token, since most experts sit out any given token.
+The fourth scheme applies only to one family of models, but an important one, and it is known as **expert parallelism**. In a **mixture-of-experts** model the single large MLP of a layer is replaced by many smaller ones, called **experts**. A small **router** scores the experts for each token, and the token's vector is sent through only the best few of them, $k$ out of $E$. The outputs are blended using the router's scores. Such a model has a great many weights, since all the experts must be stored, but does little arithmetic per token, since most experts sit out any given token.
 
 Here is such a layer, with the experts allowed to live anywhere:
 
@@ -230,7 +232,7 @@ Here is such a layer, with the experts allowed to live anywhere:
 
 The loop visits each expert, finds the tokens that chose it, sends their vectors to the GPU where that expert lives, and brings the results home. Experts are whole, separate sub-networks, so dealing them out needs no all-reduce and no cut through any matrix. A token's vector simply travels to each expert it was assigned to and back.
 
-The script builds a layer of {{< var c12.moe.experts >}} experts with random weights, each token choosing {{< var c12.moe.k >}}, places eight experts on each of {{< var c12.moe.gpus >}} GPUs, and counts where the vectors of one decode step go. A router with random weights spreads tokens evenly. A trained one has favourites, so real traffic is lumpier than this.
+The script builds a layer of {{< var c12.moe.experts >}} experts with random weights, each token choosing {{< var c12.moe.k >}}, places eight experts on each of {{< var c12.moe.gpus >}} GPUs, and counts where the vectors of one decode step go. The counting is plain arithmetic on the router's choices and runs anywhere. The timing at the end of the output needs all {{< var c12.moe.gpus >}} GPUs, and on a machine with fewer the script says so and leaves it out. A router with random weights spreads tokens evenly. A trained one has favourites, so real traffic is lumpier than this.
 
 {{< include _generated/out_c12_experts.html >}}
 
@@ -259,7 +261,7 @@ Put the four answers to the chapter's question side by side, for one generated t
 | Replicas | 0 | | throughput, [G]{.dG} times |
 | Layers in sequence | [G]{.dG} hops | one vector, {{< var c12.split.hop_kb >}} KB here | memory: about 1 / [G]{.dG} per GPU |
 | Split matrices | 2 * [L]{.dL} all-reduces, {{< var c12.tp.all_reduces >}} here | one vector, on every GPU | memory, and speed when a pass is heavy |
-| Experts | 2 * $K$ per expert layer | one vector | memory for the experts |
+| Experts | 2 * $k$ per expert layer | one vector | memory for the experts |
 
 All four sizes are multiplied by the batch, and by [S]{.dS} during prefill, since every token in the pass has a vector of its own. And the measurements add what the table cannot show: a small message costs tens of microseconds or more regardless of its size, so the middle column of counts is the one that decides the latency of decoding.
 
@@ -275,6 +277,10 @@ From there the choice follows the two questions from the start of the chapter.
 | is a mixture of experts and does not fit | to fit | experts dealt out, attention split or copied |
 
 The schemes combine. Eight GPUs can be two replicas of a four-way split, or four replicas of a two-way split, and the right grouping is the smallest split that makes the model fit and meets the latency target, repeated as many times as the hardware allows. Every step away from plain replicas trades independence for communication, so take as few of those steps as the model forces on you.
+
+### A cut this chapter did not make
+
+All four schemes divide the model. A fifth divides the prompt. The tokens of a very long prompt are dealt out in consecutive chunks, one chunk to each GPU, and every GPU holds the whole model. Most of a layer acts on each token by itself, so that part needs no communication at all. Attention is the exception. A token must read the keys and values of every earlier token, and many of those now sit on other GPUs, so in every layer each GPU's keys and values have to travel to the GPUs that hold later chunks. This is usually called **sequence parallelism**, or context parallelism. For a token being written it buys nothing, because a decode step has one token and there is nothing to deal out. Its place is the prefill of prompts so long that a single pass over them is the problem, and what crosses the links is pieces of the KV cache itself, in every layer. This chapter does not build it or measure it.
 
 ## Check yourself
 
@@ -293,7 +299,7 @@ One. The vector visits the GPUs in turn, so the pass takes at least as long as o
 :::
 
 ::: {.callout-note collapse="true" title="Find the flaw: the link moves hundreds of gigabytes per second and an all-reduce carries a few kilobytes, so splitting the matrices adds no measurable time to a decode step."}
-The bytes are not what costs. Every all-reduce pays a fixed price of some tens of microseconds to start, wait for all GPUs and finish, whatever its size, and there are two in every layer. On this model that floor was a few milliseconds per token, enough to make a single conversation slower on eight GPUs than on one.
+The bytes are not what costs. Every all-reduce pays a fixed price to start, wait for all GPUs and finish, whatever its size: tens of microseconds at the very least, and more in the middle of real work. There are two in every layer. On this model that came to several milliseconds per token, enough to make a single conversation slower on eight GPUs than on one.
 :::
 
 ## What to remember

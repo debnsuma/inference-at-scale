@@ -17,7 +17,7 @@ def nice_max(v: float) -> float:
 
 def _frame(label, ylabel, xlabel, ymax, w=600, h=320):
     f = Fig(w, h, label)
-    x0, x1, y0, y1 = 66, w - 24, h - 56, 34
+    x0, x1, y0, y1 = 66, w - 24, h - 56, 46  # room above the tallest bar for its value
     for i in range(5):
         v = ymax * i / 4
         y = y0 - (y0 - y1) * i / 4

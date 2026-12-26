@@ -58,7 +58,7 @@ The last lines of the two blocks show the only difference. Recompute computed {{
 The three-request example under the swap policy. Watch C leave in pass {{< var c13.tiny.out_pass >}}, and watch which blocks it comes back to.
 :::
 
-One detail deserves a second look. C does not return to the blocks it left. Those were given to A and B, and C takes whichever blocks happen to be free. Nothing in the model notices, because the model reads and writes through the sequence's block table, and the table now lists different numbers. The indirection that @sec-paging introduced to avoid waste is what makes swapping possible.
+One detail deserves a second look. C does not return to the blocks it left. Those were given to A and B, and C takes whichever blocks happen to be free. Nothing in the model notices, because the model reads and writes through the sequence's **block table**, the short list of block numbers that says where each stretch of its tokens lives, and the table now lists different numbers. The indirection that @sec-paging introduced to avoid waste is what makes swapping possible.
 
 ## Who gives way, and how
 
@@ -111,7 +111,7 @@ In this small model the arithmetic is 64-bit, and a difference in the sixteenth 
 
 The costs of the two policies on a real model follow from things @sec-intro and @sec-kv measured.
 
-To recompute a sequence of [S]{.dS} tokens is to prefill [S]{.dS} tokens, which was timed there: thousands of tokens per second, and still longer for a longer context.
+To recompute a sequence of [S]{.dS} tokens is to prefill [S]{.dS} tokens, which was timed there. A GPU prefills thousands of tokens per second, so the wait is short for a short context and grows with its length.
 
 To swap a sequence is to move its cache, whose size is the formula for cache bytes: for `{{< var model >}}`, {{< var mem.per_token_kb >}} KB for every token. The bytes cross once on the way out and once on the way back:
 
@@ -167,7 +167,7 @@ The fourth script hands a server {{< var c13.a100.over.requests >}} requests at 
 Where the time of each run went on the {{< var a100.name >}}. The bars are drawn to the same scale, so a shorter bar is a queue cleared sooner.
 :::
 
-The number to judge an overloaded server by is a form of the goodput of @sec-measure: the tokens it delivers to users per second. Rows it computes twice cost time and are not goodput. All three policies deliver the same {{< var c13.a100.over.tokens >}} tokens, so goodput here is that count divided by the time the queue took.
+The first number to judge these runs by is the tokens delivered to users per second. Rows that are computed twice cost time and deliver nothing, so they do not count. All three policies deliver the same {{< var c13.a100.over.tokens >}} tokens, so this is that count divided by the time the queue took. It is throughput, and not yet the goodput of @sec-measure, which counts only the requests served within a promised time. No promise is set here. What a promise would be judged on, the wait for the first token and the pauses inside an answer, is printed beside the throughput and read after it.
 
 Reserving took {{< var c13.a100.over.reserve.seconds >}} seconds. It never preempted anybody, and it could only ever run {{< var c13.a100.over.reserve.batch >}} sequences in a pass on average, because each of them sat on blocks for an answer of the longest length its limit allowed. The two over-committing policies ran {{< var c13.a100.over.swap.batch >}} sequences in a pass out of the same pool and cleared the queue in {{< var c13.a100.over.recompute.seconds >}} and {{< var c13.a100.over.swap.seconds >}} seconds. A request also reached its first token sooner: {{< var c13.a100.over.swap.first >}} seconds for the median request under swap against {{< var c13.a100.over.reserve.first >}} under reserve, because the line moves faster.
 
@@ -189,7 +189,7 @@ Swap is also the slower way back there, with {{< var c13.spark.over.swap.lost_ms
 
 ## Admission control, and how a shortage feeds itself
 
-The overload run kept {{< var c13.a100.over.headroom >}} of the pool free at admission. That is the most important setting of a server that over-commits, and the next script shows why by trying several values.
+Under the two over-committing policies the overload run kept {{< var c13.a100.over.headroom >}} of the pool free at admission. (Reserving needs no such margin, because an admitted sequence already holds every block it can grow into.) That is the most important setting of a server that over-commits, and the next script shows why by trying several values.
 
 **Headroom** is the share of the pool that must remain free after a newcomer has been let in. It is room for the sequences already running to grow into. With no headroom, a request is admitted the moment its prompt fits into whatever is free.
 

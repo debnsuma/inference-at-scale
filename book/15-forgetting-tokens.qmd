@@ -184,9 +184,9 @@ Agreement with the full cache on the last {{< var c15.scored >}} predictions. Ea
 
 Before comparing the rules, compare the first two lines of each block with the earlier sweep. This script deletes rows for real, one token at a time. The earlier one used a table and a single pass. For the window they report {{< var c15.rules.b256.window.a >}}% and {{< var c15.win.w256.a >}}% at 256 rows, and for the window with the opening kept {{< var c15.rules.b256.first.a >}}% and {{< var c15.win.w256.fa >}}%. Two quite different pieces of code arrive at the same place on the real model. Where the printed numbers differ in a decimal, that is rounding: the two scripts use different attention routines on 16-bit values.
 
-Now the rules. The bare window is far behind at every size, for the reason already found. The interesting comparison is between the two rules that both keep the opening.
+Now the rules. The bare window is far behind at every size, for the reason already found. The interesting comparison is between the two rules that both keep the opening. In the table, each cell gives the agreement and then the perplexity.
 
-| Rows per layer | Cache | Window: agreement, perplexity | Opening + window | Heavy hitters + recent |
+| Rows per layer | Cache | Window | Opening + window | Heavy hitters + recent |
 |---:|---:|---:|---:|---:|
 | 64 | {{< var c15.rules.b64.mb >}} MB | {{< var c15.rules.b64.window.a >}}%, {{< var c15.rules.b64.window.p >}} | {{< var c15.rules.b64.first.a >}}%, {{< var c15.rules.b64.first.p >}} | {{< var c15.rules.b64.heavy.a >}}%, {{< var c15.rules.b64.heavy.p >}} |
 | 128 | {{< var c15.rules.b128.mb >}} MB | {{< var c15.rules.b128.window.a >}}%, {{< var c15.rules.b128.window.p >}} | {{< var c15.rules.b128.first.a >}}%, {{< var c15.rules.b128.first.p >}} | {{< var c15.rules.b128.heavy.a >}}%, {{< var c15.rules.b128.heavy.p >}} |
@@ -231,11 +231,11 @@ So here is a natural plan: spend the same total memory, but give each layer rows
 
 {{< include _generated/out_c15_plans.html >}}
 
-| Plan | Rows, smallest and largest layer | Cache | Agreement | Perplexity |
+| Plan | Fewest and most rows in a layer | Cache | Agreement | Perplexity |
 |---|---:|---:|---:|---:|
-| Same for every layer | {{< var c15.layers.same.least >}} and {{< var c15.layers.same.most >}} | {{< var c15.layers.same.mb >}} MB | {{< var c15.layers.same.a >}}% | {{< var c15.layers.same.p >}} |
-| By need | {{< var c15.layers.need.least >}} and {{< var c15.layers.need.most >}} | {{< var c15.layers.need.mb >}} MB | {{< var c15.layers.need.a >}}% | {{< var c15.layers.need.p >}} |
-| Against need | {{< var c15.layers.against.least >}} and {{< var c15.layers.against.most >}} | {{< var c15.layers.against.mb >}} MB | {{< var c15.layers.against.a >}}% | {{< var c15.layers.against.p >}} |
+| Same&nbsp;for&nbsp;every&nbsp;layer | {{< var c15.layers.same.least >}} and {{< var c15.layers.same.most >}} | {{< var c15.layers.same.mb >}} MB | {{< var c15.layers.same.a >}}% | {{< var c15.layers.same.p >}} |
+| By&nbsp;need | {{< var c15.layers.need.least >}} and {{< var c15.layers.need.most >}} | {{< var c15.layers.need.mb >}} MB | {{< var c15.layers.need.a >}}% | {{< var c15.layers.need.p >}} |
+| Against&nbsp;need | {{< var c15.layers.against.least >}} and {{< var c15.layers.against.most >}} | {{< var c15.layers.against.mb >}} MB | {{< var c15.layers.against.a >}}% | {{< var c15.layers.against.p >}} |
 
 The honest reading of this table is that the plan did not matter. The three rows are within a point or two of agreement of one another, and a point is five tokens out of {{< var c15.scored >}}. On the {{< var a100.name >}} the same three plans score {{< var c15.a100.layers.same >}}%, {{< var c15.a100.layers.need >}}% and {{< var c15.a100.layers.against >}}%, so the gaps between plans are about as large as the gap between two machines running the same plan. If dividing rows by need were capturing something large, the control, which does the opposite of what the measurement recommends, should have been clearly the worst of the three, in perplexity as well as agreement. It is not.
 
@@ -274,6 +274,8 @@ The first is the one this chapter has been measuring: the answer changes, and it
 The second is that forgetting cannot be undone cheaply. A dropped row is not stored anywhere. If the conversation turns back to something that was forgotten, the only way to get its row again is to run the original text through the model once more.
 
 The third is bookkeeping. Positions must be tracked by hand, as the first script showed. A score-based rule needs the attention weights and a running total for every row in every layer. And rows dropped from the middle of a cache leave holes. A system that stores the cache in fixed blocks, as in @sec-paging, gets a block back only when every row in it is gone, so scattered forgetting frees less memory than the row count suggests. A sliding window frees rows in the order they were written and does not have this problem. The effect on blocks is explained here and not measured.
+
+There is also a way of forgetting that never touches the cache, and it is what most chat products do when a conversation outgrows its limit. They shorten the *text*: the oldest turns are cut out or replaced by a short summary, and the shorter text is prefilled from scratch. That costs a prefill, and it gives up whatever prefix the old text shared with the cache, the saving of @sec-prefix-reuse. In return the model reads a short conversation that is consistent with itself. Every row in its cache was computed from the text now in front of it, and none carries traces of tokens that have gone. Dropping rows is cheaper at the moment it happens and leaves the model in a state it never met in training. Cutting the text is described here and not measured.
 
 One last point puts the chapter in perspective. Everything here was done to a model trained with the full view of its context, with rows taken away after the fact. Some models are instead *trained* with a window in some or all of their layers, so that each token only ever looks a fixed distance back. Such a model loses nothing when its cache is capped at that window, because it was never looking further. That is decided at training time. It is described here and not measured, since the model used in this book was not trained that way.
 

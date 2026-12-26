@@ -48,7 +48,7 @@ h3, .ias-cap { break-after: avoid; }
 .ias-card, .ias-figure, table, .callout, div.sourceCode { box-shadow: 3px 3px 0 var(--ink); }
 .ias-figure { max-width: 92%; }
 .ias-listing { font-size: 7.6pt; overflow: visible; }
-.ias-term pre { font-size: 7.2pt; white-space: pre-wrap; }
+.ias-term pre { font-size: clamp(5.6pt, calc((100cqw - 2.1rem) / (var(--cols, 60) * 0.61)), 7.2pt); white-space: pre-wrap; }
 .ias-controls { display: none !important; }
 .ias-frames { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .ias-frame { display: block !important; break-inside: avoid; border: 1px solid var(--grid); padding: 6px; }
@@ -101,8 +101,8 @@ def main(book: Path) -> None:
         # into links inside this one document.
         body = re.sub(r'(?<![-\w])id="([^"]+)"', rf'id="{stem}--\1"', body)
         body = re.sub(r'href="#([^"]+)"', rf'href="#{stem}--\1"', body)
-        body = re.sub(r'href="\./([\w-]+)\.html#([^"]+)"', r'href="#\1--\2"', body)
-        body = re.sub(r'href="\./([\w-]+)\.html"', r'href="#\1--top"', body)
+        body = re.sub(r'href="(?:\./)?([\w-]+)\.html#([^"]+)"', r'href="#\1--\2"', body)
+        body = re.sub(r'href="(?:\./)?([\w-]+)\.html"', r'href="#\1--top"', body)
         title = TITLE.search(body)
         name = text(re.sub(r'<span class="chapter-number">.*?</span>', "", title.group(1))) if title else stem
         if number == 0:

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+from collections import Counter
+
 from bookkit import charts
 from bookkit.svg import Fig
 
@@ -146,7 +149,7 @@ def policy_picture() -> Fig:
                 x = x0 + r * (bw + 10)
                 f.rect(x, y + 48, bw, 40, "f-chip hot" if r == pick else "f-chip")
                 f.text(x + bw / 2, y + 66, f"replica {r}", "f-lbl small", "middle")
-                f.text(x + bw / 2, y + 82, f"busy: {busy[r]}", "f-tick strong", "middle")
+                f.text(x + bw / 2, y + 82, f"busy: {busy[r]}", "f-lbl small", "middle")
                 if order:
                     f.text(x + bw / 2, y + 104, order[r], "f-tick", "middle")
     return f
@@ -303,9 +306,38 @@ def busy_chart(busy: list) -> Fig:
     return f
 
 
+def settings_run(r: dict, policy: str, load: float, slots: int, spill: int) -> dict:
+    """One replay of 02b_routing_settings.py. Round robin has no spill allowance."""
+    want = spill if policy == "prefix aware" else None
+    return next(run for run in r["runs"] if run["policy"] == policy and run["load"] == load
+                and run["slots"] == slots and run["spill"] == want)
+
+
+def load_chart(r: dict) -> Fig:
+    """Share answered within a second against load, for the two policies. Each series is named
+    at the load where the two are furthest apart, clear of both lines and of the grid."""
+    loads = sorted({run["load"] for run in r["runs"]})
+    rr = [100 * settings_run(r, "round robin", load, r["slots"], r["spill"])["good_share"]
+          for load in loads]
+    pa = [100 * settings_run(r, "prefix aware", load, r["slots"], r["spill"])["good_share"]
+          for load in loads]
+    f = charts.line_chart(
+        "Share of requests answered within a second, as the load grows",
+        [f"{pct(load)}%" for load in loads], [("round robin", rr, "b"), ("prefix aware", pa, "a")],
+        "answered within 1 s, %", "load, as a share of what the fleet could do on hits alone",
+        end_labels=False)
+    k = max(range(len(loads)), key=lambda i: pa[i] - rr[i])
+    x = 96 + k * 450 / (len(loads) - 1)
+    f.text(x + 12, 264 - 218 * pa[k] / 100 + 4, f"prefix aware: {pa[k]:.0f} %", "f-tick strong")
+    f.text(x - 12, 264 - 218 * rr[k] / 100 + 18, f"round robin: {rr[k]:.0f} %", "f-tick strong",
+           "end")
+    return f
+
+
 def figures(result) -> dict:
     one = result("a100", CH, "01_one_replica")
     routing = result("a100", CH, "02_routing")
+    settings = result("a100", CH, "02b_routing_settings")
     door = result("a100", CH, "03_admission")
     scale = result("a100", CH, "04_scale_out")["rows"]
     surge = result("a100", CH, "05_autoscale")
@@ -321,6 +353,7 @@ def figures(result) -> dict:
                           top=100),
         "c19_p99": hbars("99th percentile time to first token, by routing policy",
                          by_policy(routing, "ttft_p99_ms"), load_series(routing), "ms"),
+        "c19_load": load_chart(settings),
         "c19_bucket": bucket_picture(),
         "c19_door": hbars(
             "What each way of guarding the door did to ordinary tenants and to the noisy one",
@@ -352,14 +385,16 @@ def animations(result) -> dict:
 PANELS = {
     "c19_policy": ("c19_policy", f"{D}/fleet.py", ("turn = itertools.count()", "            return r"),
                    {1: ["each replica in turn", "next(turn)"],
-                    2: ["the fewest unfinished", "emptiest = ", "random.choice"],
-                    3: ["go where this tenant", "for r in favourites", "busy[r] <= min(busy)",
-                        "return r"]}, "even"),
+                    2: ["fewest unfinished", "a tie is broken", "order = ", "random.shuffle",
+                        "return min("],
+                    3: ["this tenant's favourite", "for r in favourites",
+                        "unless it has fallen", "busy[r] <= min(busy)", "return r"]}, "even"),
 }
 
 LISTINGS = {
     "c19_serve": (f"{D}/replica.py", "Replica.serve"),
     "c19_replay": (f"{D}/fleet.py", "replay"),
+    "c19_favourites": (f"{D}/fleet.py", "favourites"),
     "c19_bucket": (f"{D}/fleet.py", "TokenBucket"),
     "c19_simulate": (f"{D}/simulate.py", "simulate"),
     "c19_scaler": (f"{D}/05_autoscale.py", ("def make_scaler():", "    return scaler")),
@@ -369,6 +404,7 @@ OUTPUTS = {
     "c19_one": ("a100", CH, "01_one_replica"),
     "c19_routing": ("a100", CH, "02_routing"),
     "c19_routing_spark": ("spark", CH, "02_routing"),
+    "c19_settings": ("a100", CH, "02b_routing_settings"),
     "c19_door": ("a100", CH, "03_admission"),
     "c19_scale": ("a100", CH, "04_scale_out"),
     "c19_surge": ("a100", CH, "05_autoscale"),
@@ -445,6 +481,32 @@ def variables(result) -> dict:
                 "p99": ms(run["ttft_p99_ms"]), "goodput": f"{run['goodput']:.1f}",
                 "good": pct(run["good_share"])} for name, run in runs.items()},
         }
+    st = result("a100", CH, "02b_routing_settings")
+
+    def pair(load, slots, spill):
+        out = {"rate": f"{settings_run(st, 'round robin', load, slots, spill)['requests'] / st['seconds']:.1f}"}
+        for name, key in (("round robin", "rr"), ("prefix aware", "pa")):
+            run = settings_run(st, name, load, slots, spill)
+            out[key] = {"hits": pct(run["hit_rate"]), "p50": ms(run["ttft_p50_ms"]),
+                        "p99": ms(run["ttft_p99_ms"]), "good": pct(run["good_share"]),
+                        "half": pct(run["good_share_half_s"])}
+        return out
+
+    def favourite(tenant, n):  # the same scramble as favourites() in fleet.py
+        return max(range(n), key=lambda r: hashlib.sha1(f"{tenant}/{r}".encode()).hexdigest())
+
+    crowd = Counter(favourite(t, st["replicas"]) for t in range(st["tenants"]))
+    loads = sorted({run["load"] for run in st["runs"]})
+    v["a100"]["set"] = {
+        "most_favoured": max(crowd.values()),
+        "full": pct(st["full_if_all_miss"]), "seconds": st["seconds"], "slots": st["slots"],
+        "spill": st["spill"], "replays": len(st["runs"]),
+        "lowest": pct(loads[0]), "highest": pct(loads[-1]),
+        **{f"l{pct(load)}": pair(load, st["slots"], st["spill"]) for load in loads},
+        **{f"s{slots}p{spill}": {f"l{pct(load)}": pair(load, slots, spill)
+                                 for load in (loads[0], loads[3])}
+           for slots, spill in ((3, 1), (6, 2), (3, 2))},
+    }
     v["a100"]["door"] = {
         "quiet": door["quiet_requests"], "noisy": door["noisy_requests"],
         "seconds": door["seconds"], "limit": door["queue_limit"], "share": pct(door["share"]),

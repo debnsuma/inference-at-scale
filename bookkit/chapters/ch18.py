@@ -27,8 +27,8 @@ def times(a: float, b: float) -> str:
 # The request state machine
 
 def states() -> Fig:
-    f = Fig(700, 150, "The four states of a request")
-    bw, gap, y = 128, 58, 24
+    f = Fig(724, 150, "The four states of a request")
+    bw, gap, y = 146, 44, 24
     boxes = [("waiting", "in the queue"), ("prefill", "prompt being read"),
              ("decode", "one token a step"), ("done", "blocks returned")]
     moves = [("admitted:", "it gets its blocks"), ("prompt all in:", "its first token"),
@@ -41,6 +41,23 @@ def states() -> Fig:
             cx = x + bw + gap / 2
             f.text(cx, y + 84, moves[i][0], "f-lbl small", "middle")
             f.text(cx, y + 102, moves[i][1], "f-lbl small mute", "middle")
+    return f
+
+
+# The model runner, as five numbered stages that match the comments in Engine.forward
+
+def runner() -> Fig:
+    stages = [("Gather", "the new tokens"), ("Look up", "their places"),
+              ("Store", "new K and V"), ("Attend", "under the mask"),
+              ("Score", "the next token")]
+    bw, gap, y = 124, 24, 34
+    f = Fig(4 + len(stages) * bw + (len(stages) - 1) * gap + 4, 104, "The model runner")
+    for i, (title, sub) in enumerate(stages):
+        x = 4 + i * (bw + gap)
+        f.badge(x + bw / 2, y - 16, i + 1)
+        f.box(x, y, bw, 56, title, sub, big=True)
+        if i < len(stages) - 1:
+            f.wire([(x + bw, y + 28), (x + bw + gap - 1, y + 28)])
     return f
 
 
@@ -228,12 +245,6 @@ FLOWS = {
         ("Run the model", "K and V read and written in the pool"),
         ("Sample", "one token from each row of scores"),
         ("Stream and free", "token out; finished blocks back")], loop=(1, 5)),
-    "c18_forward": flow("The model runner", [
-        ("Gather the new tokens", "n per request, with positions"),
-        ("Look up places", "where to write, what to read"),
-        ("Project and store", "new K and V go to their places"),
-        ("Read and attend", "one run of keys; a mask says whose"),
-        ("Scores for the next token", "from the last new token of a row")]),
 }
 
 
@@ -245,6 +256,7 @@ def figures(result) -> dict:
     return {
         "c18_states": states(),
         "c18_places": places(),
+        "c18_runner": runner(),
         "c18_ladder": ladder(lad),
         "c18_strip": strip(lad),
         "c18_budget_pause": charts.bar_chart(
@@ -277,21 +289,16 @@ PANELS = {
                   3: ["self.forward(writers, 1)", "self.forward([r], n)"],
                   4: ["sample("], 5: ["r.on_token", "self.free +=", "r.times.append"]},
                  "code-wide"),
-    "c18_forward": ("c18_forward", f"{CODE}/engine.py", "Engine.forward",
-                    {1: ["ids = torch.stack", "pos = start"],
-                     2: ["write = torch.stack", "read = torch.cat", "owner = ",
-                         "for b, e in", "where = ", "ends = "],
-                     3: ["K[:, write]", "V[:, write]", "q_proj", "k_proj", "v_proj"],
-                     4: ["mine = ", "mask = ", "K[:, read]", "scaled_dot"],
-                     5: ["return self.head"]}, "code-wide"),
 }
 
 LISTINGS = {
     "c18_request": (f"{CODE}/engine.py", "Request"),
     "c18_admit": (f"{CODE}/engine.py", "Engine.admit"),
     "c18_plan": (f"{CODE}/engine.py", "Engine.plan"),
+    "c18_forward": (f"{CODE}/engine.py", "Engine.forward"),
     "c18_sample": (f"{CODE}/engine.py", "sample"),
-    "c18_rungs": (f"{CODE}/03_ladder.py", ("SLOTS = {", "each rung is the one above")),
+    "c18_rungs": (f"{CODE}/03_ladder.py", ("# The same memory cut two ways",
+                                           "each rung is the one above")),
 }
 
 OUTPUTS = {
@@ -334,12 +341,16 @@ def machine_vars(result, m: str) -> dict:
     v["hello"] = {"steps": hello["steps"], "tokens": sum(hello["tokens"]),
                   "ttft": [ms(t) for t in hello["ttft_ms"]]}
     v["knob"] = {name: {"v" + row["value"].replace("inf", "none"):
-                        rung_vars(row, lad["requests"]) | {"step_p95": ms(row["step_p95_ms"])}
+                        rung_vars(row, lad["requests"]) | {
+                            "step_p95": ms(row["step_p95_ms"]),
+                            "pool": f"{100 * row['pool_peak']:.0f}"}
                         for row in kn[name]}
                  for name in ("max_running", "token_budget", "block")}
     v["knob"]["rate"] = kn["rate"]
     best = max(kn["max_running"], key=lambda row: row["good_share"])
-    v["knob"]["best_cap"] = best["value"]
+    caps = [row["value"] for row in kn["max_running"] if row["good_share"] == best["good_share"]]
+    v["knob"]["best_cap"] = " and ".join(caps)
+    v["knob"]["best_cap_word"] = "a cap of" if len(caps) == 1 else "caps of"
     v["knob"]["best_good"] = f"{100 * best['good_share']:.0f}"
     chk = result(m, CH, "05_library_check")
     v["check"] = {"requests": chk["requests"], "library": ms(chk["library_tpot_ms"]),

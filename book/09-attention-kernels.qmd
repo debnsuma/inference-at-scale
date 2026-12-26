@@ -1,7 +1,7 @@
 # Attention that fits in fast memory {#sec-attention-kernels}
 
 ::: lede
-Attention, written the obvious way, builds an enormous table of scores, uses it for a moment and throws it away. Nobody ever asked for the table. This chapter shows how to compute exactly the same answer without ever writing it down, and measures what that is worth: a layer that needed gigabytes of working memory needs almost none, and runs many times faster.
+Attention, written the obvious way, builds an enormous table of scores, uses it for a moment and throws it away. Nobody ever asked for the table. This chapter shows how to compute exactly the same answer without ever writing it down, and measures what that is worth: a layer that needed gigabytes of working memory needs almost none, and runs many times faster, although the arithmetic it does is the same. What changes is how many bytes are moved.
 :::
 
 ## The table nobody asked for
@@ -10,13 +10,13 @@ Go back to the one place in a transformer where tokens exchange information. In 
 
 $$A = \text{softmax}\left(\frac{Q * K^\top}{\sqrt{\dd}} + M\right) \qquad O = A * V$$
 
-The inputs $Q$, $K$ and $V$ each have one row per token and [d]{.dd} numbers per row. The output $O$ has the same shape. Those are narrow tensors: [S]{.dS} rows of [d]{.dd} numbers. In between sits something of a completely different size. Every query is compared with every key, so the scores form a square with [S]{.dS} rows and [S]{.dS} columns, and the weights form a second square just like it.
+The term $M$ is the causal mask of @sec-kv: zero where a token looks at itself or backwards, and minus infinity where it would look ahead, so that those entries come out of the softmax with a weight of zero. The inputs $Q$, $K$ and $V$ each have one row per token and [d]{.dd} numbers per row. The output $O$ has the same shape. Those are narrow tensors: [S]{.dS} rows of [d]{.dd} numbers. In between sits something of a completely different size. Every query is compared with every key, so the scores form a square with [S]{.dS} rows and [S]{.dS} columns, and the weights form a second square just like it.
 
 Here is that computation as most people would write it, and as many libraries did for years.
 
 {{< include _generated/code_c09_plain.html >}}
 
-Look at the lines that assign `scores` and `weights`. Each of them produces a complete tensor before the next line starts. That is how a framework such as PyTorch works: an operation reads its inputs from memory, computes, and writes its whole result back to memory. So the line that computes `scores` writes a full square of $\dS * \dS$ numbers. The masking line writes another. The softmax line writes a third. Only the last line returns to something narrow.
+Look at the lines that assign `scores` and `weights`. Each of them produces a complete tensor before the next line starts. That is how a framework such as PyTorch works: an operation reads its inputs from memory, computes, and writes its whole result back to memory. So the line that computes `scores` writes a full square of $\dS * \dS$ numbers. The masking line writes another. The softmax line writes a third. Only the last line returns to something narrow. All of this is for one head, and a layer has several.
 
 ::: {#fig-c09-score-table}
 {{< include _generated/fig_c09_score_table.html >}}
@@ -44,11 +44,11 @@ Now follow the score table through plain attention with that picture in mind.
 Plain attention as traffic between the two memories. A marigold square marks each time a whole table of scores makes the crossing.
 :::
 
-The first operation reads $Q$ and $K$ and writes the scores out. The second reads the scores back in and writes the weights out. The third reads the weights back in, along with $V$, and writes the output. Count the numbers that cross in either direction:
+The figure is generous to plain attention and treats masking and softmax as one operation. The first operation reads $Q$ and $K$ and writes the scores out. The second reads the scores back in and writes the weights out. The third reads the weights back in, along with $V$, and writes the output. Count the numbers that cross in either direction:
 
 $$\text{plain traffic} = 4 * \dS * \dS + 4 * \dS * \dd$$
 
-A table crosses four times, and the tables are the large term. The arithmetic performed on each score is tiny, an addition here and an exponential there, yet every score is hauled to the pantry and back, twice. The work is cheap and the walking is expensive.
+A table crosses four times, and the tables are the large term. The code above is worse still, because its masking line is an operation of its own and sends a table across twice more. The arithmetic performed on each score is tiny, an addition here and an exponential there, yet every score is hauled to the pantry and back, twice. The work is cheap and the walking is expensive.
 
 The remedy suggests itself. Bring a piece of $Q$, $K$ and $V$ to the chopping board, do *everything* that needs doing with it, the scores, the softmax and the blend, and carry only the finished output back. The scores would be born in fast memory and die there. For that to work, the pieces must be small enough to fit, which means the computation has to be cut into blocks. And there the plan runs into the softmax.
 
@@ -146,7 +146,9 @@ Look at the two loops again. For every tile of queries, the inner loop reads til
 
 Written as a single expression, and set beside the count for plain attention:
 
-$$\text{tiled traffic} = \frac{2 * \dS * \dS * \dd}{T} + 2 * \dS * \dd \qquad \text{plain traffic} = 4 * \dS * \dS + 4 * \dS * \dd$$
+$$\text{tiled traffic} = \frac{2 * \dS * \dS * \dd}{T} + 2 * \dS * \dd$$
+
+$$\text{plain traffic} = 4 * \dS * \dS + 4 * \dS * \dd$$
 
 Both grow with $\dS * \dS$. Tiling did not remove the square from the traffic. It replaced the constant 4 with $2 * \dd / T$. Divide one by the other and, for long sequences, plain attention moves about $2 * T / \dd$ times as much data as tiled attention.
 
@@ -156,7 +158,7 @@ How many rows fit is decided by the size of fast memory. A tile needs room for $
 
 $$\text{tiled traffic} \approx \frac{8 * \dS * \dS * \dd * \dd}{F}$$
 
-Doubling the fast memory halves the traffic. The next script puts numbers on this for one head of a sequence of {{< var c09.tr.S >}} tokens with a head width of {{< var c09.tr.d >}}, stored in 16 bits.
+Doubling the fast memory halves the traffic, for as long as the scores are the small part of what a tile holds. Once a tile is so large that its own $T * T$ scores take most of the room, $T$ grows only with the square root of $F$ and each doubling buys less. The next script puts numbers on this for one head of a sequence of {{< var c09.tr.S >}} tokens with a head width of {{< var c09.tr.d >}}, stored in 16 bits.
 
 {{< include _generated/out_c09_traffic.html >}}
 
@@ -215,7 +217,7 @@ The second machine shows the same thing with different constants.
 | 8,192 | {{< var c09.spark.s8192.plain_ms >}} ms | {{< var c09.spark.s8192.kernel_ms >}} ms | {{< var c09.spark.s8192.speedup >}}x | {{< var c09.a100.s8192.plain_ms >}} ms | {{< var c09.a100.s8192.kernel_ms >}} ms | {{< var c09.a100.s8192.speedup >}}x |
 | 16,384 | {{< var c09.spark.s16384.plain_ms >}} ms | {{< var c09.spark.s16384.kernel_ms >}} ms | {{< var c09.spark.s16384.speedup >}}x | {{< var c09.a100.s16384.plain_ms >}} ms | {{< var c09.a100.s16384.kernel_ms >}} ms | {{< var c09.a100.s16384.speedup >}}x |
 
-The {{< var a100.name >}} is quicker at everything, and the plain version is punished less there, which fits a machine whose main memory can be read and written at a higher rate. The gain is smaller than on the {{< var spark.name >}}, and it is still several-fold at every length in the table, from a change that altered no arithmetic at all. The memory columns are not shown because they are the same on both machines: the size of a table does not depend on which GPU holds it.
+The {{< var a100.name >}} is quicker at everything, and the plain version is punished less there, which fits a machine whose main memory can be read and written at a higher rate. The gain is smaller than on the {{< var spark.name >}}, and it is still several-fold at every length in the table, from a change that leaves the arithmetic on every score that counts exactly as it was. The memory columns are not shown because they are the same on both machines: the size of a table does not depend on which GPU holds it.
 
 ### What the Python version teaches
 
@@ -231,7 +233,7 @@ So the two benefits of tiling come apart. Cutting the computation into tiles sav
 
 The running maximum, sum and blend turn out to solve a second problem, one that belongs to decode and not to prefill.
 
-@sec-paging showed why a serving system stops storing each sequence's keys and values as one long tensor. It cuts the cache into fixed-size blocks, which this chapter calls pages, hands them out from a shared pool as sequences grow, and records in a block table which pages belong to which sequence, in order. The pages of one sequence end up scattered all over the pool.
+@sec-paging showed why a serving system stops storing each sequence's keys and values as one long tensor. It cuts the cache into fixed-size blocks, hands them out from a shared pool as sequences grow, and records in a block table which blocks belong to which sequence, in order. In this chapter a block of the cache is called a **page**, because "block" has already been used for a handful of scores read together. The thing is the same, and so is the block table. The pages of one sequence end up scattered all over the pool.
 
 That raises a question for attention. A decode step must compare the new token's query with every cached key of its sequence. If the keys are scattered, how? The plain answer is to gather them first: copy every page of the sequence into one contiguous tensor and attend as usual. That means copying the whole cache of the sequence on every decode step, for every sequence in the batch, only to throw the copy away.
 
@@ -245,17 +247,17 @@ Thirteen pages of one sequence scattered in a shared pool. The query visits them
 
 {{< include _generated/code_c09_paged.html >}}
 
-Set this beside block 4 of @fig-c09-tiled. It is the same six lines. A page plays the part of a tile of keys and values, and the single query of a decode step plays the part of the tile of queries. The one new detail is `used`: the last page of a sequence is usually only partly filled, and the rows beyond the end must not be read.
+Set this beside block 4 of @fig-c09-tiled. It is the same six lines of arithmetic. A page plays the part of a tile of keys and values, and the single query of a decode step plays the part of the tile of queries. The one new detail is `used`: the last page of a sequence is usually only partly filled, and the rows beyond the end must not be read.
 
 {{< include _generated/out_c09_paged.html >}}
 
-For a sequence of {{< var c09.pg.S >}} tokens in {{< var c09.pg.pages >}} pages, the gathering version copied {{< var c09.pg.copied_kb >}} KB before it could start, and the page-by-page version copied nothing. Their outputs differ by about {{< var c09.pg.gap >}}, which is rounding. This is why paging a cache costs so little at decode time: the attention kernel of a serving engine is written to walk a block table directly, one page at a time, and the online softmax is what makes that walk give the exact answer.
+For a sequence of {{< var c09.pg.S >}} tokens in {{< var c09.pg.pages >}} pages, the gathering version copied {{< var c09.pg.copied_kb >}} KB, the keys and values of all {{< var c09.pg.pages >}} pages, before it could start, and the page-by-page version copied nothing. Their outputs differ by about {{< var c09.pg.gap >}}, which is rounding. This is why paging a cache costs so little at decode time: the attention kernel of a serving engine is written to walk a block table directly, one page at a time, and the online softmax is what makes that walk give the exact answer.
 
 ## What it does not change
 
 It is as important to know what this technique leaves alone as what it fixes.
 
-It does not reduce the arithmetic. Every query is still compared with every earlier key, so the work still grows with $\dS * \dS$. The measurements show it: from 16,384 to 32,768 tokens the kernel's time on the {{< var spark.name >}} went from {{< var c09.spark.s16384.kernel_ms >}} ms to {{< var c09.spark.s32768.kernel_ms >}} ms, about {{< var c09.spark.kernel_growth >}} times longer for twice the tokens. Prefill of a long prompt remains quadratic. Tiling makes the constant much smaller. It does not change the curve.
+It does not reduce the arithmetic that matters. Skipping the future tiles saves the half of the table that the mask would have thrown away, and nothing else: every query is still compared with every earlier key, so the work still grows with $\dS * \dS$. The measurements show it: from 16,384 to 32,768 tokens the kernel's time on the {{< var spark.name >}} went from {{< var c09.spark.s16384.kernel_ms >}} ms to {{< var c09.spark.s32768.kernel_ms >}} ms, about {{< var c09.spark.kernel_growth >}} times longer for twice the tokens. Prefill of a long prompt remains quadratic. Tiling makes the constant much smaller. It does not change the curve.
 
 It does not touch the KV cache. The cache holds keys and values, which are the narrow tensors, and they are exactly as large as before. Everything in @sec-kv about memory per token and users per GPU stands unchanged.
 
@@ -290,4 +292,4 @@ It computes the same scores, apart from the tiles that lie entirely in the futur
 - Add a running blend of the values and attention itself can be computed tile by tile. Tiles entirely in the future are skipped.
 - Tiling at any size removes the memory footprint. Removing the traffic needs tiles that fit in fast memory, inside one compiled kernel. The traffic falls as `S * S * d / T`, so more rows per tile is better, and below `d / 2` rows it is worse than plain.
 - The same three running values let a decode step read a paged cache page by page, with no gathering copy.
-- The arithmetic is unchanged and still grows with `S * S`. The KV cache is unchanged too.
+- A faster attention kernel does the same arithmetic on every score that counts and moves far fewer bytes. The work still grows with `S * S`, and the KV cache is unchanged too.

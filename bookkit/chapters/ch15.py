@@ -103,9 +103,9 @@ def c15_agreement(rows: list) -> Fig:
         "% of next tokens that match the full cache", "rows in the cache", end_labels=False)
     for k, (name, cls) in enumerate((("window alone", "a"), ("first 4 tokens always kept", "b"))):
         y = 226 + k * 20
-        f.o.append(f'<line x1="372" y1="{y}" x2="400" y2="{y}" class="f-series {cls}"/>')
-        f.o.append(f'<circle cx="386" cy="{y}" r="4" class="f-dot {cls}"/>')
-        f.text(408, y + 4, name, "f-tick strong")
+        f.o.append(f'<line x1="336" y1="{y}" x2="364" y2="{y}" class="f-series {cls}"/>')
+        f.o.append(f'<circle cx="350" cy="{y}" r="4" class="f-dot {cls}"/>')
+        f.text(372, y + 4, name, "f-tick strong")
     return f
 
 
@@ -235,8 +235,8 @@ def c15_frame(step: int) -> Fig:
                 f.line(x0 + p * cell + cell - 8, y + 4, x0 + p * cell + 6, y + cell - 8, "f-axis")
         if rule == RULES[2]:
             for p in A_HEAVY:
-                f.o.append(f'<circle cx="{x0 + p * cell + cell / 2:g}" cy="{y + cell + 6:g}" r="3.5" class="f-badge"/>')
-            f.text(x0 + (A_HEAVY[-1] + 1) * cell + 4, y + cell + 10,
+                f.o.append(f'<circle cx="{x0 + p * cell + cell / 2:g}" cy="{y + cell + 10:g}" r="3.5" class="f-badge"/>')
+            f.text(x0 + (A_HEAVY[-1] + 1) * cell + 4, y + cell + 15,
                    "tokens that later tokens keep looking at", "f-lbl small mute")
     f.swatch(40, 252, "f-cell hot", "written now")
     f.swatch(170, 252, "f-cell cached", "row held in the cache")
@@ -258,6 +258,13 @@ def _caption(step: int) -> str:
             f"the third drops token {d['heavy hitters + recent']}.")
 
 
+def clear_labels(f: Fig) -> Fig:
+    """Give the value labels of a chart a white edge, so that a grid line behind one does not cut it."""
+    edge = ' style="paint-order:stroke;stroke:var(--white);stroke-width:4px;stroke-linejoin:round"'
+    f.o = [s.replace('class="f-tick strong"', 'class="f-tick strong"' + edge) for s in f.o]
+    return f
+
+
 # ---------------------------------------------------------------- what the build collects
 
 def figures(result) -> dict:
@@ -271,16 +278,16 @@ def figures(result) -> dict:
         "c15_formula": c15_formula(cost),
         "c15_slice": c15_slice(drop),
         "c15_tables": c15_tables(),
-        "c15_agreement": c15_agreement(win["rows"]),
-        "c15_rules": c15_rules(rules["rows"]),
+        "c15_agreement": clear_labels(c15_agreement(win["rows"])),
+        "c15_rules": clear_labels(c15_rules(rules["rows"])),
         "c15_kept": c15_kept(rules, budget),
         "c15_need": c15_need(layers["need"]),
-        "c15_cost": charts.line_chart(
+        "c15_cost": clear_labels(charts.line_chart(
             "Cache memory as the context grows, with every row kept and with a cap",
             [f"{r['context']:,}" for r in cost["rows"]],
             [("every row kept", [r["full_bytes"] / 2**20 for r in cost["rows"]], "a"),
              (f"newest {cost['budget']:,} rows kept", [r["capped_bytes"] / 2**20 for r in cost["rows"]], "b")],
-            "MB of cache for one conversation", "tokens in the conversation", unit="MB"),
+            "MB of cache for one conversation", "tokens in the conversation", unit="MB")),
         "c15_loop": flow("One decode step with a cache that is full", [
             ("Rank the stored rows", "one priority per row, per layer"),
             ("Drop the lowest", "from K and V, in that layer"),
@@ -295,13 +302,15 @@ def animations(result) -> dict:
 
 PANELS = {
     "c15_loop": ("c15_loop", "code/15-forgetting-tokens/03_eviction_rules.py",
-                 ("for t in range(budget, N - 1):", "pos[i] = torch.cat"),
-                 {1: ["priority = torch.stack", "priorities(rule", "for b, rule in enumerate"],
+                 ("for t in range(budget, N - 1):", "        dim=1)"),
+                 {1: ["priority = torch.stack", "priorities(rule", "score[i][b], half)",
+                      "for b, rule in enumerate"],
                   2: ["keep = all_but_lowest", "keep_rows(layer, keep)", "pos[i] = pos[i].gather",
                       "score[i] = score[i].gather"],
-                  3: ["where = torch.full", "out = model(batch", "position_ids=where",
-                      "output_attentions=True)"],
-                  4: ["paid = a.float()", "score[i] = F.pad", "pos[i] = torch.cat"]}, "code-wide"),
+                  3: ["where = torch.full", "device=device)", "out = model(batch", "cache=cache,",
+                      "position_ids=where", "use_cache=True,", "output_attentions=True)"],
+                  4: ["paid = a.float()", "score[i] = F.pad", "score[i] = score[i] + paid",
+                      "pos[i] = torch.cat", "dim=1)"]}, "code-wide"),
 }
 
 LISTINGS = {

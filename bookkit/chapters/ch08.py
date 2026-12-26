@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from bookkit import charts
-from bookkit.figures import flow
 from bookkit.svg import ROW, UNIT, Fig
 
 CH = "08-speculative-decoding"
@@ -40,6 +39,26 @@ def _written_before(trace: list[dict], i: int) -> list[str]:
     for r in trace[:i]:
         out += r["proposed"][:r["accepted"]] + [r["target"][r["accepted"]]]
     return out
+
+
+def tall_flow(label: str, steps: list[tuple[str, str]], gap: int = 92) -> Fig:
+    """The numbered steps of a loop, spaced out so the figure is about as tall as the code
+    it stands beside. An arrow from the last step back to the first closes the loop."""
+    bw, bh, x = 270, 56, 50
+    f = Fig(410, 24 + len(steps) * (bh + gap) - gap + 16, label)
+    centres = []
+    for i, (title, sub) in enumerate(steps):
+        y = 16 + i * (bh + gap)
+        centres.append(y + bh / 2)
+        with f.step(i + 1):
+            f.box(x, y, bw, bh, title, sub, big=True)
+            f.badge(x - 26, y + bh / 2, i + 1)
+        if i < len(steps) - 1:
+            f.wire([(x + bw / 2, y + bh), (x + bw / 2, y + bh + gap - 1)])
+    a, b = centres[0], centres[-1]
+    f.wire([(x + bw, b), (x + bw + 30, b), (x + bw + 30, a), (x + bw + 1, a)])
+    f.text(x + bw + 38, (a + b) / 2 + 4, "repeat", "f-lbl")
+    return f
 
 
 # One round, drawn as a function of the step, so nothing moves between frames.
@@ -251,7 +270,7 @@ def speedup_chart(sweep: dict) -> Fig:
     ymax = charts.nice_max(max(max(v) for _, v, _ in series))
     y = 264 - (264 - 34) / ymax  # the height of 1.0: the frame is 600 by 320
     f.line(66, y, 576, y, "f-axis")
-    f.text(572, y + 15, "1.0: no gain", "f-tick strong", "end")
+    f.text(74, y + 15, "1.0: no gain", "f-tick strong")
     return f
 
 
@@ -269,12 +288,12 @@ def figures(result) -> dict:
             [(busy, cost["busy_ms"], "a"), ("one conversation", cost["target_ms"], "b")],
             "ms for the whole pass", "new tokens per conversation in the pass",
             end_labels=False), [(busy, "a"), ("one conversation", "b")]),
-        "c08_round_flow": flow("One round of speculative decoding", [
+        "c08_round_flow": tall_flow("One round of speculative decoding", [
             ("Draft guesses k tokens", "k small passes, one after another"),
             ("Target checks them", "one pass over k + 1 tokens"),
             ("Keep the matching run", "stop at the first wrong guess"),
             ("Commit", "kept guesses + 1 target token"),
-            ("Roll back both caches", "forget the discarded guesses")], loop=(1, 5)),
+            ("Roll back both caches", "forget the discarded guesses")], gap=200),
         "c08_rollback": rollback_figure(g),
         "c08_residual": residual_figure(result("spark", CH, "03_sampling_exact")),
         "c08_expected": _legend(charts.line_chart(
@@ -307,17 +326,20 @@ def animations(result) -> dict:
     return {"c08_round": [(round_frame(g, s), caps[s]) for s in range(len(caps))]}
 
 
-_LOOP = ("while tokens.shape[1] < goal", '"accepted": n')
+# The end marker must be a line of the first loop only: the search for it runs from the bottom
+# of the file, and the lookup loop further down has lines that look much the same.
+_LOOP = ("while tokens.shape[1] < goal", "rollback(d_cache, d_len)")
 PANELS = {
     "c08_round": ("c08_round_flow", "code/08-speculative-decoding/spec.py", _LOOP,
-                  {1: ["# Draft:", "guess = tokens", "proposal = []", "for _ in range(k)",
-                       "out = draft(", "guess = out.logits", "proposal.append",
-                       "proposal = torch.cat"],
-                   2: ["# Target:", "inputs = torch.cat", "out = target(", "choice = out.logits"],
-                   3: ["# Keep guesses", "agree =", "n = int("],
-                   4: ["# Commit", "# its correction", "own = choice", "tokens = torch.cat",
-                       "stopped ="],
-                   5: ["# Roll back", "rollback(", "d_len ="]}, "code-wide"),
+                  {1: ["# Draft:", "# its own guess", "# what it has not read", "guess = tokens",
+                       "proposal = []", "for _ in range(k)", "out = draft(", "guess = out.logits",
+                       "proposal.append", "proposal = torch.cat"],
+                   2: ["# Target:", "# newest token and all", "inputs = torch.cat", "out = target(",
+                       "choice = out.logits"],
+                   3: ["# Keep guesses", "# one the target disagrees", "agree =", "n = int("],
+                   4: ["# Commit", "# one token from the target", "# its correction",
+                       "# after the last guess", "own = choice", "tokens = torch.cat"],
+                   5: ["# Roll back", "# of the discarded", "rollback(", "d_len ="]}, "code-wide"),
 }
 LISTINGS = {
     "c08_lookup_guess": ("code/08-speculative-decoding/spec.py", "lookup_guess"),
@@ -335,6 +357,7 @@ OUTPUTS = {
     "c08_sampling": ("spark", CH, "03_sampling_exact"),
     "c08_sweep": ("spark", CH, "04_speedup_sweep"),
     "c08_lookup": ("spark", CH, "05_prompt_lookup"),
+    "c08_busy": ("spark", CH, "06_busy_pass"),
 }
 
 
@@ -381,6 +404,11 @@ def _machine(result, m: str) -> dict:
                              "speedup": f"{r['speedup']:.2f}",
                              "draft_speedup": f"{r['draft_speedup']:.2f}"}
                for r in result(m, CH, "05_prompt_lookup")["rows"]},
+        "busy2": _ms(b[2]), "busy_step_pct": f"{100 * (b[2] - b[1]) / (b[16] - b[1]):.0f}",
+        "bp": {f"n{r['new_tokens']}": {"mm": _ms(r["matrix multiplications"]),
+                                         "att": _ms(r["attention"]), "copy": _ms(r["copying"]),
+                                         "total": _ms(r["total_ms"])}
+               for r in result(m, CH, "06_busy_pass")["rows"]},
         "paying": sum(r["speedup"] > 1 for r in sweep["rows"]), "runs": len(sweep["rows"]),
         "identical": identical, "differing": len(sweep["rows"]) - identical,
     }
@@ -398,6 +426,8 @@ def _check_claims(v: dict, result) -> None:
     t = dict(zip(cost_s["new_tokens"], cost_s["target_ms"], strict=True))
     b = dict(zip(cost_s["new_tokens"], cost_s["busy_ms"], strict=True))
     lu = {m: {r["prompt"]: r for r in result(m, CH, "05_prompt_lookup")["rows"]}
+          for m in ("spark", "a100")}
+    bp = {m: {r["new_tokens"]: r for r in result(m, CH, "06_busy_pass")["rows"]}
           for m in ("spark", "a100")}
     facts = {
         "a 16-token pass costs within 25% of a 1-token pass on both machines":
@@ -446,6 +476,13 @@ def _check_claims(v: dict, result) -> None:
             and lu["spark"]["story"]["draft_speedup"] < 1,
         "lookup: the edit needs between 55% and 75% of the passes":
             0.55 < lu["spark"]["edit"]["rounds"] / result("spark", CH, "05_prompt_lookup")["new_tokens"] < 0.75,
+        "the busy pass: from 1 to 2 tokens matrix multiplications stay within 15% while attention "
+        "and copying each grow, and from 2 to 16 tokens matrix multiplications grow by over 15%":
+            all(abs(bp[m][2]["matrix multiplications"] / bp[m][1]["matrix multiplications"] - 1) < 0.15
+                and bp[m][2]["attention"] > 1.5 * bp[m][1]["attention"]
+                and bp[m][2]["copying"] > 1.2 * bp[m][1]["copying"]
+                and bp[m][16]["matrix multiplications"] > 1.15 * bp[m][2]["matrix multiplications"]
+                for m in bp),
         "the draft's cache per token is over half the target's":
             cost_s["draft_cache_bytes_per_token"] > 0.5 * cost_s["target_cache_bytes_per_token"],
     }

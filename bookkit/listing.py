@@ -122,9 +122,10 @@ def listing(path: str, scope, steps: dict[int, list[str]] | None = None) -> str:
                     f'<span class="ias-ln">{first + offset}</span>{tag}'
                     f'<span class="ias-src">{html_line or " "}</span></div>')
     name = scope if isinstance(scope, str) else f"lines {first} to {last}"
+    widest = max(len(text) for text in source)  # the listing sets its type so this line fits
     return (f'<div class="ias-card ias-code"><div class="ias-cap"><span>{escape(shown(path))}</span>'
             f'<span class="ias-scope">{escape(name)}</span></div>'
-            f'<div class="ias-listing">{"".join(rows)}</div></div>')
+            f'<div class="ias-listing" style="--cols: {max(widest, 40)}">{"".join(rows)}</div></div>')
 
 
 def panel(figure_svg: str, path: str, scope, steps: dict[int, list[str]], layout="") -> str:
@@ -134,6 +135,9 @@ def panel(figure_svg: str, path: str, scope, steps: dict[int, list[str]], layout
     return ('<p class="ias-hint">Select a numbered block or a line of code to see its counterpart.</p>'
             f'<div class="{cls}"><div class="ias-card ias-fig">{figure_svg}</div>'
             f'{listing(path, scope, steps)}</div>')
+
+
+FIT_LIMIT = 118  # the longest line a card shrinks its type for
 
 
 def terminal(command: str, output: str, where: str, clip: tuple[str, str] | None = None) -> str:
@@ -148,5 +152,9 @@ def terminal(command: str, output: str, where: str, clip: tuple[str, str] | None
             raise ListingError(f"{command}: output has no line with {clip!r}") from None
         lines = lines[a:b + 1]
     body = escape("\n".join(lines))
+    # The card sets its type so that its widest line fits, down to a smallest size. Lines
+    # longer than FIT_LIMIT characters are prose, and wrap.
+    widest = max((len(text) for text in lines if len(text) <= FIT_LIMIT), default=0)
+    fit = f' style="--cols: {max(widest, 60)}"'
     return (f'<div class="ias-card ias-term"><div class="ias-cap"><span>$ {escape(shown(command))}</span>'
-            f'<span class="ias-scope">{escape(where)}</span></div><pre>{body}</pre></div>')
+            f'<span class="ias-scope">{escape(where)}</span></div><pre{fit}>{body}</pre></div>')

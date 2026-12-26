@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from html import escape
 
 from bookkit import charts
@@ -276,9 +277,34 @@ def _tp(result, n):
     return result("a100", CH, f"04_tensor_parallel_g{n}")
 
 
+def _bars(label, xlabels, values, ylabel, xlabel, fmt="{:.0f}") -> Fig:
+    """A bar chart like charts.bar_chart, with the top of the scale chosen so that no value
+    label lands on a gridline."""
+    _, (_, _, base, ceiling) = charts._frame("", "", "", 1)
+    span = base - ceiling  # height of the plot area that charts._frame draws
+    step = 10 ** math.floor(math.log10(max(values)))
+    tops = [m * step for m in (1, 1.2, 1.6, 2, 2.4, 3, 4, 5, 6, 8, 10, 12) if m * step >= max(values)]
+
+    def clear(top):  # a label occupies 5 to 17 px above its bar
+        return not any(span * v / top + 5 < span * i / 4 < span * v / top + 17
+                       for v in values for i in range(1, 5))
+
+    top = next((t for t in tops if clear(t)), tops[0])
+    f, (x0, x1, y0, y1) = charts._frame(label, ylabel, xlabel, top)
+    slot = (x1 - x0) / len(values)
+    for i, (lab, v) in enumerate(zip(xlabels, values, strict=True)):
+        bh = (y0 - y1) * v / top
+        bx = x0 + i * slot + slot * 0.22
+        f.rect(bx, y0 - bh, slot * 0.56, bh, "f-bar")
+        f.text(bx + slot * 0.28, y0 - bh - 7, fmt.format(v), "f-tick strong", "middle")
+        f.text(bx + slot * 0.28, y0 + 18, lab, "f-tick", "middle")
+    return f
+
+
 def decode_chart(batches, tp) -> Fig:
-    """Step time by batch, 1 GPU against 8. The end labels are placed here so that the lower
-    one sits under its line and cannot run into the upper line."""
+    """Step time by batch, 1 GPU against 8. The end labels are placed here: the upper one to
+    the left of its last point, where the line has already fallen away, and the lower one
+    under its line."""
     one = [r["step_ms"] for r in tp[1]["rows"]]
     eight = [r["step_ms"] for r in tp[8]["rows"]]
     f = charts.line_chart(
@@ -286,8 +312,9 @@ def decode_chart(batches, tp) -> Fig:
         [("1 GPU", one, "a"), ("split across 8", eight, "b")],
         "ms per decode step", "sequences decoded together", end_labels=False)
     ymax = charts.nice_max(max(one + eight))
-    x, y0, y1 = f.w - 24 - 30, f.h - 56, 34
-    f.text(x - 10, y0 - (y0 - y1) * one[-1] / ymax - 12, f"1 GPU: {one[-1]:.0f} ms",
+    _, (_, x1, y0, y1) = charts._frame("", "", "", 1)
+    x = x1 - 30  # the last point of a line chart
+    f.text(x - 14, y0 - (y0 - y1) * one[-1] / ymax + 2, f"1 GPU: {one[-1]:.0f} ms",
            "f-tick strong", "end")
     f.text(x + 10, y0 - (y0 - y1) * eight[-1] / ymax + 22, f"split across 8: {eight[-1]:.0f} ms",
            "f-tick strong", "end")
@@ -303,11 +330,11 @@ def figures(result) -> dict:
         "c12_split_mlp": split_mlp(),
         "c12_cache_home": cache_home(tp[1]),
         "c12_experts": experts(result("a100", CH, "05_expert_placement")),
-        "c12_replicas": charts.bar_chart(
+        "c12_replicas": _bars(
             "Tokens per second from 1, 2, 4 and 8 replicas", [str(r["replicas"]) for r in rep],
             [r["tokens_per_s"] for r in rep], "tokens/s, all replicas", "replicas, one per GPU"),
         "c12_tp_decode": decode_chart(batches, tp),
-        "c12_tp_prefill": charts.bar_chart(
+        "c12_tp_prefill": _bars(
             "Prefill time by number of GPUs the matrices are split across",
             [str(n) for n in COUNTS], [tp[n]["prefill_ms"] for n in COUNTS],
             "ms to prefill", "GPUs the matrices are split across"),
@@ -396,6 +423,10 @@ def variables(result) -> dict:
         r = tp[n]
         v["tp"][f"g{n}"] = {
             "prefill": ms(r["prefill_ms"]), "floor": f"{r['floor_ms']:.1f}",
+            # the same step with the all-reduces switched off, and what they cost in place
+            "alone": ms(r["no_reduce_ms"]),
+            "reduce_cost": f"{r['rows'][0]['step_ms'] - r['no_reduce_ms']:.1f}",
+            "reduce_cost_us": f"{(r['rows'][0]['step_ms'] - r['no_reduce_ms']) / r['all_reduces'] * 1000:.0f}",
             "per_reduce_us": f"{r['floor_ms'] / r['all_reduces'] * 1000:.0f}",
             "gap": f"{r['gap']:.2f}", "weights_gb": f"{r['layer_weights_bytes'] / 2**30:.2f}",
             "cache_kb": f"{r['cache_bytes_per_token'] / 1024:.0f}",

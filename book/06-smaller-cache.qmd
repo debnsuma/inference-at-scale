@@ -40,7 +40,9 @@ Eight query heads reading eight, four, two and then one key and value head. The 
 
 Take a tiny case. A layer has 8 query heads of width 8. With multi-head attention a token leaves behind 8 keys and 8 values of 8 numbers each: 128 numbers. Group the query heads in fours and 2 keys and 2 values are left: 32 numbers. With a single shared head it is 16. The cache shrinks by exactly the factor by which the heads are shared.
 
-What is given up is variety. Two query heads that share a key and value head can still ask different questions, and so attend to different tokens, but they judge every token by the same label and receive the same content from it. Whether a model can afford that is settled during training, by comparing models built each way, and the grouped form with a few shared heads is the one most current models have settled on. For someone serving a model this is also the limit of the technique: the number of key and value heads is built into the weights and cannot be changed afterwards.
+What is given up is variety. Two query heads that share a key and value head can still ask different questions, and so attend to different tokens, but they judge every token by the same label and receive the same content from it. Whether a model can afford that is settled during training, by comparing models built each way. The grouped form, with each key and value head shared by a few query heads, is a common choice in current open models, and the model of this book is one of them. For someone serving a model this is also the limit of the technique: the number of key and value heads is built into the weights and cannot be changed afterwards.
+
+Sharing heads is not the only design of this kind. **Multi-head latent attention** stores one narrow vector per token and layer, a compressed summary from which the keys and values of every head are rebuilt when they are read. **Cross-layer attention** lets neighbouring layers read one stored set of keys and values, which shrinks the factor [L]{.dL} in place of the heads. Both follow the same rule as grouped-query attention: the saving is a property of the weights, chosen before training, and the server takes it as it finds it.
 
 ## Grouped attention in code
 
@@ -103,6 +105,8 @@ In code, writing and reading are two short functions.
 {{< include _generated/code_c06_dequantise.html >}}
 
 Every key and every value vector gets a step of its own, kept as a 16-bit float. Those 2 bytes per vector are why the savings measured below fall a little short of a half and a quarter. The 4-bit counts are packed two to a byte, so the bytes reported are bytes really occupied.
+
+This is one quantiser among many, and each of its properties is a choice that could have been made differently. Its marks are evenly spaced, so what it stores is a whole number. It is **symmetric**: the ruler reaches equally far on both sides of zero. It reaches all the way to the largest entry, so no entry is cut off. One step is shared by the [d]{.dd} numbers of one vector, where it could have been shared by a whole layer, or kept separately for each of the [d]{.dd} positions across all tokens. And the step is worked out from the vector at the moment it is written, with nothing measured beforehand, which suits a cache: its rows do not exist until a conversation produces them, and each is written once and never revised. The other answers to these questions are a ruler that is not centred on zero, a ruler that stops short of the largest entry, a step shared by more or fewer numbers, and an 8-bit float in place of a whole number. @sec-weights works through all of them on the model's weights, where there is time to choose carefully. For the cache, the simple quantiser is enough to show where the difficulty lies.
 
 ## Why the simple version fails
 
@@ -190,7 +194,7 @@ The yardstick row matters even more here. With nothing quantised, the three text
 
 By that measure the 8-bit cache keeps {{< var c06.q.spark.b8.kept >}}% of the choices and the rotated one {{< var c06.q.spark.b8r.kept >}}%, a small step down from the yardstick. The plain 4-bit cache keeps {{< var c06.q.spark.b4.kept >}}%, and its texts leave the original after {{< var c06.q.spark.b4.until >}} tokens. It is not a slightly worse cache. It is a broken one. The rotation brings it back to {{< var c06.q.spark.b4r.kept >}}%, a large repair that still leaves a model nobody would serve. Keys at 8 bits with values at 4 keep {{< var c06.q.spark.k8v4.kept >}}%, close to 8 bits everywhere, in {{< var c06.q.spark.k8v4.kb >}} KB per token.
 
-Two limits should be stated. Agreement with the 16-bit text is not the same as quality: a different token at a near tie is often an equally good one, and three prompts are a small sample. And the rotation spreads the giant entries without removing them, which is why it is enough at 8 bits and not at 4.
+Two limits should be stated. Agreement with the 16-bit text is not the same as quality: a different token at a near tie is often an equally good one, and three prompts are a small sample. And the rotation spreads the giant entries without removing them, which is why it is enough at 8 bits and not at 4. It is also not the only answer to outlier channels. A separate step for each of the {{< var c06.out.d >}} positions, shared across tokens, would give the giant positions a ruler of their own, at the price of having to know the range of each position before the rows arrive. This chapter did not measure that design.
 
 ## What each saving buys in users
 
@@ -212,7 +216,7 @@ Conversations of 4,096 tokens that fit in memory at once on the {{< var spark.na
 | keys 8-bit, values 4-bit | {{< var c06.cap.spark.k8v4.kb >}} KB | {{< var c06.cap.spark.k8v4.u4096 >}} | {{< var c06.cap.a100.k8v4.u4096 >}} |
 | 4-bit | {{< var c06.cap.spark.b4.kb >}} KB | {{< var c06.cap.spark.b4.u4096 >}} | {{< var c06.cap.a100.b4.u4096 >}} |
 
-: Users that fit at 4,096 tokens of context each, on both machines.
+: Users that fit at 4,096 tokens of context each, on both machines. {tbl-colwidths="[46,18,18,18]"}
 
 The second row is the table of @sec-kv again. The row above it shows what sharing heads had already bought: without it, half as many users would fit. Each row below is a choice open to whoever runs the model. An 8-bit cache is {{< var c06.cap.spark.b8.smaller >}} times smaller, not quite 2 because of the step stored with every vector. Keys at 8 bits with values at 4 make it {{< var c06.cap.spark.k8v4.smaller >}} times smaller, and together with shared heads that fits {{< var c06.cap.spark.gain_all >}} times as many conversations as multi-head attention at 16 bits. The 4-bit row is there for completeness: its users would be reading the output of a damaged model.
 
@@ -222,7 +226,7 @@ The savings are not free. Before every decode step, this store turns the whole c
 
 Both savings so far shrink the row a token leaves behind. A more radical design leaves no row at all in most layers. Attention keeps every earlier token available, which is why its memory grows with the context. A **recurrent** layer keeps a **state** of fixed size instead, and folds each new token into it. The price is that the state is a summary: a token cannot be looked up again exactly, as a key in a cache can. Some recent models mix the two, with recurrent layers for most of the depth and an attention layer every so often for exact recall.
 
-`{{< var c06.hyb.model >}}` is a small model of this kind. The claim can be checked, first from its published configuration and then by weighing what it keeps between steps.
+`{{< var c06.hyb.model >}}` is a small model of this kind. The claim can be checked, first from its published configuration and then by weighing what it keeps between steps. The configuration names the two kinds of layer `full_attention` and `linear_attention`. The second is the recurrent kind: the last lines of the output show that what such a layer keeps is two tensors whose shapes do not contain the number of tokens.
 
 {{< include _generated/out_c06_recurrent.html >}}
 

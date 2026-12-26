@@ -94,7 +94,7 @@ FIGURE_CSS = """
 .f-axis { stroke: var(--ink); stroke-width: 1.2; }
 .f-rule { stroke: var(--grid); stroke-width: 1; stroke-dasharray: 3 4; }
 .f-tick { font-family: var(--font-mono); font-size: 11.5px; fill: var(--mute); }
-.f-tick.strong { fill: var(--ink); font-weight: 600; }
+.f-tick.strong { fill: var(--ink); font-weight: 600; paint-order: stroke; stroke: var(--white); stroke-width: 4px; stroke-linejoin: round; }
 .f-series { fill: none; stroke-width: 2.6; }
 .f-series.a { stroke: var(--ink); } .f-series.b { stroke: var(--accent); }
 .f-dot.a { fill: var(--ink); } .f-dot.b { fill: var(--accent); }

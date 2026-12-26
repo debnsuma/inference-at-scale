@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 from bookkit import charts
-from bookkit.figures import flow
+from bookkit.figures import bars, flow
 from bookkit.svg import Fig
 
 CH = "03-measuring-inference"
@@ -47,16 +47,7 @@ def _lines(label, xlabels, series, ylabel, xlabel, ymax=None):
 
 def _bars(label, xlabels, values, texts, ylabel, xlabel, ymax=None):
     """Like charts.bar_chart, with the text above each bar given by the caller."""
-    ymax = ymax or charts.nice_max(max(values))
-    f, (x0, x1, y0, y1) = charts._frame(label, ylabel, xlabel, ymax)
-    slot = (x1 - x0) / len(values)
-    for i, (lab, v, text) in enumerate(zip(xlabels, values, texts, strict=True)):
-        bh = (y0 - y1) * v / ymax
-        bx = x0 + i * slot + slot * 0.22
-        f.rect(bx, y0 - bh, slot * 0.56, bh, "f-bar")
-        f.text(bx + slot * 0.28, y0 - bh - 7, text, "f-tick strong", "middle")
-        f.text(bx + slot * 0.28, y0 + 18, lab, "f-tick", "middle")
-    return f
+    return bars(label, xlabels, values, ylabel, xlabel, texts, ymax)
 
 
 def _hbars(label, rows, scale_max, w=700, name_w=250):
@@ -220,10 +211,10 @@ def limits_map() -> Fig:
     rows = [
         ("The fixed cost of a step", "Python and thousands of kernel launches",
          "Do more with each launch", "batching, compiled graphs, a serving engine"),
-        ("Reading the weights", "memory bandwidth, paid on every step",
-         "Move fewer bytes for each token", "quantised weights, smaller models, batching"),
+        ("Memory traffic", "bytes moved on every step, mostly weights",
+         "Move fewer bytes for each token", "quantised weights, batching, attention kernels"),
         ("The arithmetic", "long prompts and large batches",
-         "Do less work, or add hardware", "reused prefixes, faster kernels, more GPUs"),
+         "Do less of it, or share it out", "reused prefixes, more GPUs"),
         ("Memory for the caches", "one KV cache for every conversation",
          "Store less, and pack it well", "paged allocation, a compressed cache"),
         ("Waiting in line", "the tail of the latency",
@@ -336,7 +327,7 @@ def figures(result) -> dict:
              ("predicted", [r["ms"] for r in pred["rows"]], "b")],
             "ms for one decode step", "sequences decoded together (B)",
             ymax=charts.nice_max(max(max(r["measured_ms"], r["ms"]) for r in pred["rows"]) * 1.2)),
-        "c03_batch_tps": charts.bar_chart(
+        "c03_batch_tps": bars(
             "Tokens per second from one GPU as the batch grows",
             [str(r["batch"]) for r in batch["rows"]], [r["tokens_per_s"] for r in batch["rows"]],
             "tokens per second, all sequences together", "sequences decoded together (B)"),
@@ -370,14 +361,14 @@ def animations(result) -> dict:
 
 
 PANELS = {
-    "c03_time_decode": ("c03_flow", f"{CODE}/06_batch_decode.py", "time_decode",
-                        {1: ["ids = prompt.repeat", "# B sequences", "# here, which"],
+    "c03_time_decode": ("c03_flow", f"{CODE}/06_batch_decode.py",
+                        ("ids = prompt.repeat", "tokens_per_s = batch"),
+                        {1: ["ids = prompt.repeat"],
                          2: ["# prefill fills", "# (B, 1)"],
                          4: ["times = []", "for _ in range(STEPS)", "torch.cuda.synchronize()",
                              "start = time.perf_counter()", "# B tokens in", "times.append"],
                          3: ["# warm up", "out = model(nxt, cache=out.cache, use_cache=True)"],
-                         5: ["step_ms", "cache_bytes", "for layer in out.cache", "tokens_per_s",
-                             "return {"]}, "code-wide"),
+                         5: ["step_ms = statistics", "tokens_per_s = batch"]}, "code-wide"),
 }
 
 LISTINGS = {

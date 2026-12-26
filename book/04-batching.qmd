@@ -81,21 +81,21 @@ Now add time. Requests arrive when users send them, and something has to decide 
 ::: {#fig-c04-static .column-page-right}
 {{< include _generated/panel_c04_static.html >}}
 
-Static batching. The inner function runs one batch to the end. The outer one fills the next batch from the queue.
+Static batching. Each time round the outer loop, one batch is filled from the queue and run to the end.
 :::
 
-1. **Wait for a full batch.** Requests are taken from the queue in the order they came, and the batch cannot start before its last member has arrived. The `max_wait` argument is a time limit on that waiting. Leave it at its default, for ever, for now. It returns a little further on.
+1. **Wait for a full batch.** Requests are taken from the queue in the order they came, and the batch cannot start before its last member has arrived. The `max_wait` argument is a time limit on that waiting. At its default the limit is infinite, and the batch always waits until it is full. @sec-c04-window puts the limit to use.
 2. **Prefill together.** One pass over the padded rectangle gives every sequence its first token.
 3. **Decode together.** One pass gives every row one more token, including rows whose answer is already complete. Their new tokens are computed and thrown away.
 4. **Until every answer is done.** The loop ends when the longest answer does.
 
 Serving one request at a time is the same code with a batch size of 1, which is how the comparisons below run it.
 
-A tiny example shows where this goes wrong. Four requests enter a batch together and write 12, 4, 7 and 3 tokens. The batch runs for 12 steps, because the longest answer needs 12. Four slots for 12 steps is 4 \* 12 = 48 slot-steps of GPU work. The tokens anybody wanted number 12 + 4 + 7 + 3 = 26. The other 22 slot-steps, nearly half, wrote tokens for sequences that were already finished.
+A tiny example shows where this goes wrong. Four requests enter a batch together and write 12, 4, 7 and 3 tokens. The batch runs for 12 steps, because the longest answer needs 12. Call each row of the batch a **slot**: a place that one sequence occupies for one step at a time. Four slots for 12 steps is 4 \* 12 = 48 slot-steps of GPU work. The tokens anybody wanted number 12 + 4 + 7 + 3 = 26. The other 22 slot-steps, nearly half, wrote tokens for sequences that were already finished.
 
 ## What static batching wastes
 
-There are three separate kinds of waste in that scheme, and each can be measured. The script runs one static batch of {{< var c04.waste.batch >}} requests on the real model, with prompt and answer lengths drawn the way real traffic looks: mostly short, a few long. A ninth request arrives {{< var c04.waste.late_ms >}} ms after the batch has started.
+There are three separate kinds of waste in that scheme, and each can be measured. The script runs one static batch of {{< var c04.waste.batch >}} requests on the real model, with prompt and answer lengths drawn the way real traffic looks: mostly short, a few long. A real model ends its answer by writing a stop token. To keep the runs repeatable, each request here carries the number of tokens its answer will have, and no scheduler in this chapter looks at that number in advance: a scheduler only learns that a sequence is done when it is done. A ninth request arrives {{< var c04.waste.late_ms >}} ms after the batch has started.
 
 {{< include _generated/out_c04_waste.html >}}
 
@@ -113,11 +113,13 @@ The same batch on a time axis. Each request writes for as long as its answer nee
 
 All three have the same root. A static batch is shaped by its extremes, the longest prompt and the longest answer, and real traffic is made of requests that are nothing like their extremes.
 
-### A first repair: stop waiting for a full batch
+### A first repair: stop waiting for a full batch {#sec-c04-window}
 
 The cheapest of the three to attack is the waiting. A bus that will not leave until every seat is taken can sit at the stop all night. So give it a timetable: leave when full, or after a fixed delay, whichever comes first. In serving this is **dynamic batching**. The batch opens a **wait window** when its first request is ready, and when the window closes it starts with whoever has arrived, even if that is one request. It is the `max_wait` argument in @fig-c04-static, and nothing else in the code changes.
 
-The window is a small dial of its own. A long window gives fuller batches and makes the first arrival wait longer. A short one starts quickly with a batch that is mostly empty. Either way the repair is partial. Once the batch has started it is as closed as before: its padding is fixed by its longest prompt, its finished rows are computed to the end, and a request that arrives one millisecond after the window closes still waits for the whole batch. Dynamic batching suits models whose requests all take one pass, such as an image classifier. For a model that takes a different number of passes for every request, the measurements later in this chapter show how little it changes.
+The window is a small dial of its own. A long window gives fuller batches and makes the first arrival wait longer. A short one starts quickly with a batch that is mostly empty. Either way the repair is partial. Once the batch has started it is as closed as before: its padding is fixed by its longest prompt, its finished rows are computed to the end, and a request that arrives one millisecond after the window closes still waits for the whole batch. Dynamic batching suits models whose requests all take one pass, such as an image classifier. For a model that takes a different number of passes for every request, @sec-c04-replay measures how little it changes.
+
+The padding has a cheap partial repair of its own. If several requests are waiting, the server need not take them strictly in order: it can sort them by prompt length and put prompts of similar length in the same batch, which is called **bucketing**. A batch of near-equal prompts has little padding. Bucketing does nothing for the larger waste, because it sorts by the one length the server knows, and the length that keeps slots occupied is the length of the answer, which nobody knows when the batch is formed.
 
 ## Continuous batching {#sec-c04-continuous}
 
@@ -165,7 +167,7 @@ In the static rows, the first batch is the worked example from earlier: D is don
 
 The totals: {{< var c04.tl.tokens >}} tokens took static batching {{< var c04.tl.static_passes >}} passes and continuous batching {{< var c04.tl.cont_passes >}}. The larger difference is for the users. A request waited {{< var c04.tl.static_wait >}} passes on average for its first token under static batching and {{< var c04.tl.cont_wait >}} under continuous. And on the real model, {{< var c04.tl.same >}} of the {{< var c04.tl.requests >}} requests wrote exactly the tokens they write alone.
 
-## The same workload, four ways
+## The same workload, four ways {#sec-c04-replay}
 
 A drawn schedule with ten requests is a demonstration. For a measurement, the last experiment replays a workload in real time: {{< var c04.replay.spark.requests >}} requests arriving at random moments over about {{< var c04.replay.spark.span >}} seconds, {{< var c04.replay.spark.rate >}} per second on average, with prompts and answers of mixed lengths and {{< var c04.replay.spark.tokens >}} tokens to write in total. The identical requests, with identical arrival times, are served four ways: one at a time, in static batches of {{< var c04.replay.spark.batch >}}, in dynamic batches of up to {{< var c04.replay.spark.batch >}} with a wait window of {{< var c04.replay.spark.wait_ms >}} ms, and with continuous batching limited to {{< var c04.replay.spark.batch >}} slots.
 
@@ -187,11 +189,11 @@ Mean time to first token for the same requests, queueing included.
 
 **One at a time** is hopeless under this load, and it is worth seeing why. Requests arrive faster than they can be served singly, so the queue grows for the whole replay. The mean wait for a first token was {{< var c04.replay.spark.one.ttft >}} s. Once a request reaches the front it is served briskly, at {{< var c04.replay.spark.one.tpot >}} ms per token. The GPU was never slow. It was simply busy with one person.
 
-**Static batching** wrote {{< var c04.replay.spark.static_vs_one >}} times the tokens per second, and brought the mean TTFT down to {{< var c04.replay.spark.static.ttft >}} s. But look at its last line: only {{< var c04.replay.spark.static.slot_use >}}% of the slot-steps it computed wrote a token anyone wanted. The rest were finished rows. And a first token still takes seconds, because every request waits for a batch to fill and usually for the previous batch to end.
+**Static batching** wrote {{< var c04.replay.spark.static_vs_one >}} times the tokens per second, and brought the mean TTFT down to {{< var c04.replay.spark.static.ttft >}} s. But look at its last line: averaged over its decode passes, only {{< var c04.replay.spark.static.slot_use >}}% of its slots were writing a token anyone wanted. The rest held finished rows. And a first token still takes seconds, because every request waits for a batch to fill and usually for the previous batch to end.
 
 **Dynamic batching** is the same machine with the wait window added, and its line is the measurement promised earlier. Its first batch started with {{< var c04.replay.spark.dyn_first >}} of {{< var c04.replay.spark.batch >}} slots filled instead of waiting for all of them. Over the whole replay it reached {{< var c04.replay.spark.dyn.tps >}} tokens per second with a mean TTFT of {{< var c04.replay.spark.dyn.ttft >}} s, against {{< var c04.replay.spark.static.tps >}} and {{< var c04.replay.spark.static.ttft >}} s for static batching. Under this load the window matters little, because the server is busy and by the time one batch ends the next one's members are usually waiting already. What holds a request up is the batch in front of it, and the window does nothing about that.
 
-**Continuous batching** changed the experience completely. Mean TTFT was {{< var c04.replay.spark.cont.ttft >}} s and even the 99th percentile was {{< var c04.replay.spark.cont.ttft_p99 >}} s: a request arrives, finds a free slot, and is prefilled on the next pass. Throughput was {{< var c04.replay.spark.cont_vs_one >}} times that of one at a time. That figure understates what the scheduler can do, because here it was limited by the traffic and not by the GPU: the replay ended {{< var c04.replay.spark.cont.after_last >}} s after the last request arrived, and its slots were occupied only {{< var c04.replay.spark.cont.slot_use >}}% of the time for want of requests to put in them.
+**Continuous batching** changed the experience completely. Mean TTFT was {{< var c04.replay.spark.cont.ttft >}} s and even the 99th percentile was {{< var c04.replay.spark.cont.ttft_p99 >}} s: a request arrives, finds a free slot, and is prefilled on the next pass. Throughput was {{< var c04.replay.spark.cont_vs_one >}} times that of one at a time. That figure understates what the scheduler can do, because here it was limited by the traffic and not by the GPU: the replay ended {{< var c04.replay.spark.cont.after_last >}} s after the last request arrived, and on average only {{< var c04.replay.spark.cont.slot_use >}}% of its slots were occupied, for want of requests to put in them.
 
 Now the price, in the lines for time per output token. The mean rises only a little, from {{< var c04.replay.spark.one.tpot >}} ms alone to {{< var c04.replay.spark.cont.tpot >}} ms under continuous batching, as the first section predicted for batches of this size. The tail moves more. Under continuous batching the 99th percentile gap was {{< var c04.replay.spark.cont.tpot_p99 >}} ms, {{< var c04.replay.spark.tail_ratio >}} times its mean. Those long gaps are the pauses described in @sec-c04-continuous: every time a newcomer's prompt is read, everyone already writing misses a beat. A user sees it as a brief stutter in the stream.
 
@@ -199,12 +201,18 @@ One more thing shows in the log of that run. The number of sequences in the batc
 
 The same replay on the other machine tells the same story with different constants.
 
-| | {{< var spark.name >}} tokens/s | TTFT mean | TPOT mean | TPOT p99 | {{< var a100.name >}} tokens/s | TTFT mean | TPOT mean | TPOT p99 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| One at a time | {{< var c04.replay.spark.one.tps >}} | {{< var c04.replay.spark.one.ttft >}} s | {{< var c04.replay.spark.one.tpot >}} ms | {{< var c04.replay.spark.one.tpot_p99 >}} ms | {{< var c04.replay.a100.one.tps >}} | {{< var c04.replay.a100.one.ttft >}} s | {{< var c04.replay.a100.one.tpot >}} ms | {{< var c04.replay.a100.one.tpot_p99 >}} ms |
-| Static, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.spark.static.tps >}} | {{< var c04.replay.spark.static.ttft >}} s | {{< var c04.replay.spark.static.tpot >}} ms | {{< var c04.replay.spark.static.tpot_p99 >}} ms | {{< var c04.replay.a100.static.tps >}} | {{< var c04.replay.a100.static.ttft >}} s | {{< var c04.replay.a100.static.tpot >}} ms | {{< var c04.replay.a100.static.tpot_p99 >}} ms |
-| Dynamic, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.spark.dyn.tps >}} | {{< var c04.replay.spark.dyn.ttft >}} s | {{< var c04.replay.spark.dyn.tpot >}} ms | {{< var c04.replay.spark.dyn.tpot_p99 >}} ms | {{< var c04.replay.a100.dyn.tps >}} | {{< var c04.replay.a100.dyn.ttft >}} s | {{< var c04.replay.a100.dyn.tpot >}} ms | {{< var c04.replay.a100.dyn.tpot_p99 >}} ms |
-| Continuous, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.spark.cont.tps >}} | {{< var c04.replay.spark.cont.ttft >}} s | {{< var c04.replay.spark.cont.tpot >}} ms | {{< var c04.replay.spark.cont.tpot_p99 >}} ms | {{< var c04.replay.a100.cont.tps >}} | {{< var c04.replay.a100.cont.ttft >}} s | {{< var c04.replay.a100.cont.tpot >}} ms | {{< var c04.replay.a100.cont.tpot_p99 >}} ms |
+| Machine | Policy | Tokens/s | TTFT mean, s | TPOT mean, ms | TPOT p99, ms |
+|:---|:---|---:|---:|---:|---:|
+| {{< var spark.name >}} | One at a time | {{< var c04.replay.spark.one.tps >}} | {{< var c04.replay.spark.one.ttft >}} | {{< var c04.replay.spark.one.tpot >}} | {{< var c04.replay.spark.one.tpot_p99 >}} |
+| {{< var spark.name >}} | Static, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.spark.static.tps >}} | {{< var c04.replay.spark.static.ttft >}} | {{< var c04.replay.spark.static.tpot >}} | {{< var c04.replay.spark.static.tpot_p99 >}} |
+| {{< var spark.name >}} | Dynamic, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.spark.dyn.tps >}} | {{< var c04.replay.spark.dyn.ttft >}} | {{< var c04.replay.spark.dyn.tpot >}} | {{< var c04.replay.spark.dyn.tpot_p99 >}} |
+| {{< var spark.name >}} | Continuous, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.spark.cont.tps >}} | {{< var c04.replay.spark.cont.ttft >}} | {{< var c04.replay.spark.cont.tpot >}} | {{< var c04.replay.spark.cont.tpot_p99 >}} |
+| {{< var a100.name >}} | One at a time | {{< var c04.replay.a100.one.tps >}} | {{< var c04.replay.a100.one.ttft >}} | {{< var c04.replay.a100.one.tpot >}} | {{< var c04.replay.a100.one.tpot_p99 >}} |
+| {{< var a100.name >}} | Static, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.a100.static.tps >}} | {{< var c04.replay.a100.static.ttft >}} | {{< var c04.replay.a100.static.tpot >}} | {{< var c04.replay.a100.static.tpot_p99 >}} |
+| {{< var a100.name >}} | Dynamic, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.a100.dyn.tps >}} | {{< var c04.replay.a100.dyn.ttft >}} | {{< var c04.replay.a100.dyn.tpot >}} | {{< var c04.replay.a100.dyn.tpot_p99 >}} |
+| {{< var a100.name >}} | Continuous, {{< var c04.replay.spark.batch >}} | {{< var c04.replay.a100.cont.tps >}} | {{< var c04.replay.a100.cont.ttft >}} | {{< var c04.replay.a100.cont.tpot >}} | {{< var c04.replay.a100.cont.tpot_p99 >}} |
+
+: The replay on both machines. TTFT includes queueing. {tbl-colwidths="[20,24,12,14,15,15]"}
 
 ## What each user pays as the batch grows {#sec-c04-price}
 

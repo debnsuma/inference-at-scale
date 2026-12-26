@@ -14,7 +14,7 @@ So the question worth measuring is how much more a pass costs when it carries se
 
 {{< include _generated/out_c08_verify_cost.html >}}
 
-Each line is one size of pass. Read the first figure on each line, the target with one conversation. One new token takes {{< var c08.spark.pass1 >}} ms. Sixteen take {{< var c08.spark.pass16 >}} ms, which is {{< var c08.spark.pass16_ratio >}} times the cost of one, not sixteen times. Leave the batch figures aside for the moment. @sec-c08-costs returns to them.
+Each line is one size of pass. Read the first figure on each line, the target with one conversation. One new token takes {{< var c08.spark.pass1 >}} ms. Sixteen take {{< var c08.spark.pass16 >}} ms, which is {{< var c08.spark.pass16_ratio >}} times the cost of one, not sixteen times. Leave the batch figures aside for the moment. @sec-c08-costs returns to them, and to the jump in the upper line of the figure below.
 
 ::: {#fig-c08-pass-cost}
 {{< include _generated/fig_c08_pass_cost.html >}}
@@ -133,7 +133,7 @@ Both "output" lines reproduce the target's line, whichever draft was used, and t
 
 The line marked "shortcut" draws the replacement from $p$ itself, which is tempting and wrong: token 0 comes out {{< var c08.samp.shortcut_first >}} of the time where the target wants {{< var c08.samp.p_first >}}. Tokens the draft likes get two chances, as a guess and again in the redraw.
 
-A full round applies the rule to each guess in order, stops at the first rejection, and, if every guess survives, draws one more token from the target. The last line of the output checks whole rounds: over {{< var c08.samp.seq_runs >}} runs, the frequency of each of the {{< var c08.samp.seq_outcomes >}} possible three-token sequences is within {{< var c08.samp.seq_gap >}} of its probability under the target alone.
+A full round applies the rule to each guess in order, stops at the first rejection, and, if every guess survives, draws one more token from the target. The last two lines of the output check whole rounds: over {{< var c08.samp.seq_runs >}} runs, the frequency of each of the {{< var c08.samp.seq_outcomes >}} possible three-token sequences is within {{< var c08.samp.seq_gap >}} of its probability under the target alone.
 
 ## What decides the speed-up
 
@@ -156,7 +156,7 @@ Try it with numbers. With $\alpha = 0.8$ and $k = 4$ a round writes 1 + 0.8 + 0.
 ::: {#fig-c08-expected}
 {{< include _generated/fig_c08_expected.html >}}
 
-Tokens per round from the formula. More guesses help only while they are likely to survive. With 6 in 10 kept, the curve is flat after four guesses, near 1 / (1 - 0.6) = 2.5.
+Tokens per round from the formula. More guesses help only while they are likely to survive. With 6 in 10 kept, the curve has almost stopped rising by four guesses, and its ceiling is 1 / (1 - 0.6) = 2.5.
 :::
 
 @fig-c08-expected shows the other trap. The numerator can never exceed $1 / (1 - \alpha)$, because a long run of guesses is almost certain to break somewhere, while the denominator grows with every guess. So there is a best $k$, beyond which each extra guess costs a pass and almost never lands. And for the smallest round, $k = 1$, the method pays only if $\alpha > c$: the draft must be right more often than it is expensive.
@@ -254,7 +254,17 @@ Every technique in this book trades something, and this one trades three things.
 
 **Wasted work.** Every rejected guess is a draft pass that produced nothing. When acceptance is low this waste is the whole bill, as the story prompt showed.
 
-**The idle capacity is only idle once.** The spare capacity this method lives on is the same capacity a server uses to decode for many users in one pass, the batching of @sec-batching. Return to the batch figures of the first output. With {{< var c08.busy_batch >}} conversations sharing each pass, a pass that carries one token per conversation takes {{< var c08.spark.busy1 >}} ms, and one that carries 16 tokens per conversation takes {{< var c08.spark.busy16 >}} ms, {{< var c08.spark.busy16_ratio >}} times as long, where for a single conversation the two cost about the same. Each verifying pass now costs about as much as two ordinary ones, and the gains measured above shrink accordingly. The {{< var a100.name >}}, with far more arithmetic to spare, still verified that batch for {{< var c08.a100.busy16_ratio >}} times the cost of a one-token pass: how much capacity is idle depends on the hardware and on the load. Speculative decoding shortens each user's wait on a lightly loaded server. On a busy one it competes with the other users for the same arithmetic.
+**The idle capacity is only idle once.** The spare capacity this method lives on is the same capacity a server uses to decode for many users in one pass, the batching of @sec-batching. Return to the batch figures of the first output. With {{< var c08.busy_batch >}} conversations sharing each pass, a pass that carries one token per conversation takes {{< var c08.spark.busy1 >}} ms, and one that carries 16 tokens per conversation takes {{< var c08.spark.busy16 >}} ms, {{< var c08.spark.busy16_ratio >}} times as long, where for a single conversation the two cost about the same. Each verifying pass now costs about as much as two ordinary ones, and the gains measured above shrink accordingly.
+
+@fig-c08-pass-cost shows that the extra cost arrives in two parts, a jump from one token to two and then a slow climb. The last script of the chapter takes the busy pass apart to see what each part is. It runs the pass with 1, 2 and 16 new tokens per conversation under PyTorch's profiler, which reports the time the GPU spent in every operation, and sorts the operations into four kinds of work.
+
+{{< include _generated/out_c08_busy.html >}}
+
+The jump is not arithmetic. The matrix multiplications, which are the arithmetic of the model, take {{< var c08.spark.bp.n1.mm >}} ms with one token per conversation and {{< var c08.spark.bp.n2.mm >}} ms with two. What grows is attention, from {{< var c08.spark.bp.n1.att >}} ms to {{< var c08.spark.bp.n2.att >}} ms, and copying, from {{< var c08.spark.bp.n1.copy >}} ms to {{< var c08.spark.bp.n2.copy >}} ms. A single new token needs no mask, because it may look at everything before it. Two or more new tokens need a causal mask among themselves, and for a masked pass over a cached conversation this library takes a slower route through attention, one that first makes its own copy of every conversation's keys and values. That is bytes being moved, the cost that @sec-attention-kernels is about. It grows with the size of the batch and the length of the cache, and not with the number of guesses, which is why a single conversation, with a sixteenth of the cache, hardly notices it. An engine whose attention reads the cache where it lies would not pay it.
+
+The slow climb is mostly arithmetic. From 2 tokens to 16 the matrix multiplications go from {{< var c08.spark.bp.n2.mm >}} ms to {{< var c08.spark.bp.n16.mm >}} ms. Sixteen conversations with sixteen tokens each are 256 rows through every layer, and on this machine that many rows are no longer free.
+
+The {{< var a100.name >}} shows the same two parts in its profile, with matrix multiplications at {{< var c08.a100.bp.n1.mm >}}, {{< var c08.a100.bp.n2.mm >}} and {{< var c08.a100.bp.n16.mm >}} ms for the three passes. But they are a few milliseconds each inside a pass of {{< var c08.a100.busy1 >}} ms that is mostly fixed cost, so there the whole verifying pass for the batch came to {{< var c08.a100.busy16_ratio >}} times a one-token pass. How much capacity is idle depends on the hardware and on the load. Speculative decoding shortens each user's wait on a lightly loaded server. On a busy one it competes with the other users for the same memory traffic and the same arithmetic.
 
 A batch adds a second difficulty that a single conversation never meets. In one round, one conversation may keep all of its guesses and its neighbour none. Their caches then need different lengths, while a batched cache is one tensor with one length. An engine has to pad the short rows and mask the padding, or keep the cache in per-conversation blocks, as @sec-paging does, and it has to decide per conversation, from the acceptance it has seen so far, whether guessing is still worth a share of the pass. Speculation across a batch of conversations is not measured here; the single-conversation numbers above are its best case.
 

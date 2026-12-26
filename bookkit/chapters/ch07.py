@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from bookkit import charts
-from bookkit.figures import flow
 from bookkit.svg import Fig
 
 CH = "07-scheduling"
@@ -46,6 +45,26 @@ def loop_grid(r: dict) -> Fig:
     f.swatch(x0, yl + 24, "f-cell cached", "writes one more token (decode)")
     f.rect(x0, yl + 37, 14, 14, "f-chip ghost")
     f.text(x0 + 22, yl + 49, "slot empty", "f-lbl small")
+    return f
+
+
+def tall_flow(label: str, steps: list[tuple[str, str]], gap: int = 150) -> Fig:
+    """The numbered steps of a loop, spaced out so the figure is about as tall as the code
+    it stands beside. An arrow from the last step back to the first closes the loop."""
+    bw, bh, x = 270, 56, 50
+    f = Fig(410, 24 + len(steps) * (bh + gap) - gap + 16, label)
+    centres = []
+    for i, (title, sub) in enumerate(steps):
+        y = 16 + i * (bh + gap)
+        centres.append(y + bh / 2)
+        with f.step(i + 1):
+            f.box(x, y, bw, bh, title, sub, big=True)
+            f.badge(x - 26, y + bh / 2, i + 1)
+        if i < len(steps) - 1:
+            f.wire([(x + bw / 2, y + bh), (x + bw / 2, y + bh + gap - 1)])
+    a, b = centres[0], centres[-1]
+    f.wire([(x + bw, b), (x + bw + 30, b), (x + bw + 30, a), (x + bw + 1, a)])
+    f.text(x + bw + 38, (a + b) / 2 + 4, "repeat", "f-lbl")
     return f
 
 
@@ -220,12 +239,12 @@ def figures(result) -> dict:
             [stall["decode_ms"]] + [row["pass_ms"] for row in stall["rows"]],
             "ms for the pass", "tokens in the prompt that joins the pass"),
         "c07_room": room(),
-        "c07_serve": flow("The scheduler's loop", [
+        "c07_serve": tall_flow("The scheduler's loop", [
             ("Let arrivals in", "requests whose time has come"),
             ("Plan the pass", "writers first, then prompt pieces"),
             ("Run the pass", "every token of it, together"),
             ("Hand out tokens", "each stamped with the time"),
-            ("Let the finished leave", "their slot is free again")], loop=(1, 5)),
+            ("Let the finished leave", "their slot is free again")]),
         "c07_race_still": race(one, None),
         "c07_policies": policy_bars(pol),
         "c07_chunk_ttft": charts.bar_chart(
@@ -249,7 +268,8 @@ PANELS = {
                  {1: ['"prefill_first"', "# everything"],
                   2: ['"decode_first"', "wait until nobody", "return 0 if decoding"],
                   3: ["chunked: the rest", "return max("]}, "even"),
-    "c07_serve": ("c07_serve", "code/07-scheduling/scheduler.py", "serve",
+    "c07_serve": ("c07_serve", "code/07-scheduling/scheduler.py",
+                  ("while pending and", "free.sort(reverse=True)"),
                   {1: ["while pending and", "waiting.append"],
                    2: ["= plan(", "policy, budget, order, active", "work = ", "work.append"],
                    3: ["wait_for_gpu()", "clock = ", "run_pass", "picked = ", "ms = (", "start, now"],

@@ -104,6 +104,8 @@ When the model is sure, its top token holds {{< var c16.sure.top_pct >}}% and th
 
 The generation output adds a lesson about combining the controls. With the temperature at 1.5, top-k with $k = 50$ left about {{< var c16.gen.r4.choices >}} candidates per step (scores that tie at the cut are all kept), and the average log-probability came back from {{< var c16.gen.r3.logp >}} to {{< var c16.gen.r4.logp >}}: sentences again. Top-p at the same temperature did far less. It left {{< var c16.gen.r5.choices >}} candidates per step on average, and its text scored {{< var c16.gen.r5.logp >}}. The reason is the order of operations. The temperature is applied first, and 1.5 flattens the distribution so much that it takes a large part of the vocabulary to add up to 90% of it. The nucleus is enormous and mostly tail. A count is immune to this. A probability threshold is not.
 
+Top-k and top-p are the two filters this chapter builds and measures. Serving engines offer a few relatives, and each is the same kind of edit: a rule that decides which scores survive before the draw. **Min-p** keeps every token whose probability is at least a set fraction of the top token's probability, so the cut moves with the model's confidence as the nucleus does, without the sorting and running sum. **Typical sampling** keeps the tokens whose surprise is closest to the average surprise of the distribution, which can drop the single likeliest token when it is far more predictable than the rest. A **logit bias** is the bluntest of them: the caller adds a fixed number to the scores of chosen tokens, to push a word up or to forbid it outright. None of them changes the shape of the loop in `samplers.py`. Each would be one more function that takes the scores and returns the scores, placed in the chain in @sec-c16-chain.
+
 The last block is the kind of setting chat systems ship: a temperature a little below 1 with top-p 0.9. It chose among {{< var c16.gen.r6.choices >}} tokens per step on average and scored {{< var c16.gen.r6.logp >}}, with {{< var c16.gen.r6.repeat_pct >}}% of its runs repeated. One sampled text is one sample, and another seed gives another text, so read these rows as an illustration of each rule and not as a ranking.
 
 ## Penalising repetition
@@ -118,7 +120,7 @@ In the generation output, greedy with a penalty of 1.3 repeats {{< var c16.gen.r
 
 The penalty is blunt: it cannot tell a harmful repeat from a necessary one. Gentler relatives subtract a fixed amount, once per token that has appeared or once per appearance. They are not measured here. All of them need the token ids of the sequence, not just the scores, on the device where sampling runs.
 
-## The whole chain
+## The whole chain {#sec-c16-chain}
 
 Serving systems apply these edits in a fixed order, and a request carries the four numbers that configure it: a penalty, a temperature, a $k$ and a $p$.
 
@@ -182,7 +184,7 @@ Does it find likelier text? The first part of `04_beam_search.py` writes {{< var
 
 Greedy's text has a log-probability of {{< var c16.beam.logp_w1 >}}. With 8 beams the best text found has {{< var c16.beam.logp_w8 >}}. Since these are logarithms, the difference of {{< var c16.beam.gain_w8 >}} means the model considers the 8-beam text about {{< var c16.beam.times_likelier >}} times as likely as the greedy one.
 
-The rows in between hold a caution. Two beams reached {{< var c16.beam.logp_w2 >}} and four beams {{< var c16.beam.logp_w4 >}}, and more beams did not always mean a likelier text. Beam search is still short-sighted. It drops candidates on their score *so far*, and a wider beam keeps a different set of survivors, which can crowd out the one prefix that would have paid off later.
+The rows in between hold a caution. {{< var c16.beam.caution >}}. Beam search is still short-sighted. It drops candidates on their score *so far*, and a wider beam keeps a different set of survivors, which can crowd out the one prefix that would have paid off later.
 
 Whether a likelier text is a *better* one depends on the task. Where there is a right answer, as in translation or transcription, it usually is. For open-ended writing the likeliest text tends to be generic and repetitive, which is why chat systems sample instead. Read the 8-beam text above with that in mind. A full implementation also retires a beam at the stop token and divides scores by length, so that short texts do not win merely by having fewer probabilities to multiply. The script writes a fixed number of tokens and needs neither.
 
@@ -233,7 +235,7 @@ The script does not build that cache again. It counts what such a cache would ho
 ::: {#fig-c16-blocks}
 {{< include _generated/fig_c16_blocks.html >}}
 
-Cache blocks held by the beams of one request with 2,048 tokens of context: a private copy for every beam, or identical blocks stored once. The megabytes are block counts multiplied by the cache size per token.
+Cache blocks held by the beams of one request with 2,048 tokens of context: a private copy for every beam, or identical blocks stored once. The megabytes are block counts multiplied by the cache size of one block of {{< var c16.beam.block >}} tokens.
 :::
 
 With 8 beams, private copies need {{< var c16.beam.s2048_w8.own >}} blocks. With sharing, {{< var c16.beam.s2048_w8.shared >}} blocks hold the same information, {{< var c16.beam.s2048_w8.saved >}} times fewer, barely more than the {{< var c16.beam.s2048_w1.own >}} a single greedy sequence needs. The per-step reorder turns from a copy of the whole cache into a copy of a few small tables. This saving is counted, not timed: a block-based beam step is not measured in this chapter.
@@ -286,7 +288,7 @@ The script asks the model to invent a person and reply with a JSON object, {{< v
 
 {{< include _generated/out_c16_constrained.html >}}
 
-Of the {{< var c16.con.samples >}} free samples, {{< var c16.con.free_parse >}} parse as the object that was asked for, and {{< var c16.con.free_match >}} match the grammar character for character. Under the mask all {{< var c16.con.held_match >}} match, and that number is not a measurement of how well the model behaved. It is a property of the method: no other outcome can be sampled.
+Of the {{< var c16.con.samples >}} free samples, {{< var c16.con.free_parse >}} parse as the object that was asked for, and {{< var c16.con.free_match >}} match the grammar character for character. The failures are of two kinds. {{< var c16.con.free_fenced >}} answers arrived inside a code fence, three backticks and the word `json`, which a parser rejects. Another {{< var c16.con.free_lines >}} were correct JSON spread over several lines: a parser accepts those, but they are not the one layout this small grammar describes, so they count against it. Under the mask all {{< var c16.con.held_match >}} match, and that number is not a measurement of how well the model behaved. It is a property of the method: no other outcome can be sampled.
 
 The last block makes the same point with some force. The model was asked for a poem about the sea and held to the grammar anyway. It wrote `{{< var c16.con.poem_text >}}`. At the first step, the tokens the grammar allowed held {{< var c16.con.poem_legal >}} the model's probability. The mask does not persuade the model. It overrules it.
 
@@ -320,6 +322,8 @@ The table is not free. Building it took {{< var c16.con.compile_s >}} seconds, t
 
 This small machine cannot describe nesting. Real JSON allows objects inside objects to any depth, and tracking that needs a stack as well as a state, so one table row per state is no longer enough. Engines handle this with more elaborate precomputation, whose cost per step is not measured in this chapter. The principle carries over: walk the vocabulary ahead of time, and leave only a lookup in the decode loop.
 
+Where some work per step cannot be avoided, there is a second way to hide it. The state of the grammar is known as soon as the previous token has been chosen, which is before the model's pass for the current step has even started. So the mask for a step can be worked out on the CPU *while* the GPU runs the pass that produces the scores it will be applied to. The two overlap, and the mask delays the token only if it takes longer than the pass. The loop in this chapter does the two one after the other, so that each can be timed on its own.
+
 On the {{< var a100.name >}} the walk takes {{< var c16.a100.con.slow >}} ms per step beside a decode pass of {{< var c16.a100.con.step >}} ms, which is {{< var c16.a100.con.slow_x >}} times the pass, and the lookup takes {{< var c16.a100.con.fast >}} ms. The walk runs on the CPU, so a faster GPU does nothing for it.
 
 ## Check yourself
@@ -348,4 +352,4 @@ The first half is true and the second does not follow. The mask guarantees the s
 - Temperature rescales the gaps between scores, top-k and top-p remove the tail, and a repetition penalty lowers tokens already used. All of them edit scores before one softmax and one draw, and their order matters.
 - For one sequence on the GPU the whole chain is a percent or two of a decode step. Sorting the vocabulary for top-p is its most expensive piece and grows with the batch, and moving the scores to the CPU first makes it many times worse.
 - Beam search turns one request into several rows of the batch and several copies of the KV cache, and reorders that cache on every step. Sharing identical cache blocks between beams removes nearly all of the extra memory.
-- A grammar mask makes malformed output impossible by forbidding tokens before the choice. Walking the vocabulary at every step costs about as much as the model's own pass. Walking it once per grammar and looking the mask up costs almost nothing.
+- A grammar mask makes malformed output impossible by forbidding tokens before the choice. Walking the vocabulary at every step costs as much as the model's own pass, or more. Walking it once per grammar and looking the mask up costs almost nothing.

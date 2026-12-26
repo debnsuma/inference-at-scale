@@ -34,7 +34,7 @@ One request from prompt to answer, and the loop that carries it out.
 
 Take the blocks in order.
 
-1. **Tokenize.** The prompt is cut into tokens and each token is replaced by its position in the vocabulary, a plain integer. From this point on the model sees numbers, not letters. The prompt used here becomes {{< var spark.ch1.prompt_tokens >}} tokens once the chat formatting is added around the question.
+1. **Tokenize.** The prompt is cut into tokens and each token is replaced by its position in the vocabulary, a plain integer. From this point on the model sees numbers, not letters. A chat model also expects a few marker tokens that say who is speaking and where the answer should begin, and the tokenizer adds them around the question. With those, the prompt used here becomes {{< var spark.ch1.prompt_tokens >}} tokens.
 2. **Prefill.** All of those tokens go through the model together, in a single pass. The model produces one row of scores for every token position, because that is how it is built, but only the last row answers the question we care about: what follows the whole prompt? This first pass has a name, **prefill**, because besides producing the first prediction it fills a store of intermediate results that later steps will reuse. @sec-kv is about that store.
 3. **Pick the next token.** The script takes the highest score in the last row.
 4. **Show it.** The token is turned back into text and printed immediately. Nothing stops us from sending a token to the user the moment it exists, and this is why answers appear to be typed out. Streaming is not a visual effect. It is the natural shape of the computation.
@@ -63,11 +63,13 @@ The run above was timed token by token. @fig-timeline lays those measurements en
 Every pass of one answer, laid end to end. The dark block produces the first token. Each lighter block produces one more, and the last one produces the stop token. Measured on the {{< var spark.name >}}.
 :::
 
-The first token took {{< var spark.ch1.ttft >}} ms. After that the model produced a token about every {{< var spark.ch1.tpot >}} ms, which is {{< var spark.ch1.tps >}} tokens per second, and the whole answer of {{< var spark.ch1.output_tokens >}} tokens took {{< var spark.ch1.total >}} ms. A person reads perhaps five to ten tokens per second, so at this pace the text arrives faster than it can be read.
+The first token took {{< var spark.ch1.ttft >}} ms. After that the model produced a token about every {{< var spark.ch1.tpot >}} ms, which is {{< var spark.ch1.tps >}} tokens per second. The whole run took {{< var spark.ch1.total >}} ms: the {{< var spark.ch1.output_tokens >}} tokens of the answer, and one last pass whose result was the stop token. A person reads perhaps five to ten tokens per second, so at this pace the text arrives faster than it can be read.
 
 The total time follows a simple rule:
 
 $$\text{time for an answer} = \text{TTFT} + (\text{output tokens} - 1) * \text{TPOT}$$
+
+The first token costs one TTFT and every token after it costs one TPOT. (The run above took one pass more than the formula counts, the pass that produced the stop token, which the user never sees.)
 
 This small formula explains why different uses of the same model feel so different. Ask for a long essay and the second term takes over: at the pace measured above, a 500-token answer would take about {{< var spark.ch1.long_s >}} seconds, and nearly all of it is decode. Paste in a long report and ask for a one-word verdict, and the first term is all that matters. Which of the two numbers deserves attention depends entirely on what the model is being used for, and a system tuned for one can be poor at the other.
 
@@ -91,17 +93,17 @@ The way to find out is to make the prompt much longer and time both phases again
 Prefill time grows with the prompt. The time of one decode step barely moves. Measured on the {{< var spark.name >}}.
 :::
 
-Look at the two rates the output gives for each prompt, in tokens per second. During prefill the model gets through thousands of tokens every second. During decode it produces a few dozen. It is the same model on the same GPU, and the difference is a factor of several hundred. Prefill and decode are best thought of as two different workloads that happen to share a model.
+Look at the two rates the output gives for each prompt, in tokens per second. During prefill the model gets through thousands of tokens every second. During decode it produces a few dozen. It is the same model on the same GPU, and the difference is a factor of a hundred or more, several hundred for the longer prompts. Prefill and decode are best thought of as two different workloads that happen to share a model.
 
 The reason is in how the work can be arranged.
 
-**Prefill is parallel.** Every token of the prompt is known before the pass begins. A GPU is a machine for doing the same arithmetic on a great many numbers at once, so it processes all the prompt tokens side by side. Giving it 512 tokens instead of 128 does not take four times as long, because for small inputs most of the GPU was sitting idle anyway. Only when the prompt is long enough to keep the whole GPU busy does the time start to grow in step with the length, which is what the last rows of the output show.
+**Prefill is parallel.** Every token of the prompt is known before the pass begins. A GPU is a machine for doing the same arithmetic on a great many numbers at once, so it processes all the prompt tokens side by side. Giving it 512 tokens instead of 128 does not take four times as long ({{< var spark.pf.p512.ms >}} ms against {{< var spark.pf.p128.ms >}} ms), because for small inputs most of the GPU was sitting idle anyway. Only when the prompt is long enough to keep the whole GPU busy does the time start to grow with the length, which is what the last two prompts show. There it grows a little faster than the length, because every token also has to look at every token before it, a cost that @sec-kv opens up.
 
-**Decode is sequential.** Token ten cannot be computed until token nine exists, because token nine is part of its input. No amount of hardware changes that. So each decode pass carries one token through the model, and for that one token the GPU still has to walk through every layer and touch every one of the model's weights, {{< var spark.ch1.weights_gb >}} GB of them here. There is very little arithmetic to do for a single token, so the pass is dominated by fixed costs: moving weights out of memory, and the bookkeeping of launching thousands of small operations one after another. A GPU doing decode for one user is a very large engine idling.
+**Decode is sequential.** Token ten cannot be computed until token nine exists, because token nine is part of its input. No amount of hardware changes that. So each decode pass carries one token through the model, and for that one token the GPU still has to walk through every layer and touch every one of the model's weights, {{< var spark.ch1.weights_gb >}} GB of them here. There is very little arithmetic to do for a single token, so the pass is dominated by fixed costs: moving weights out of memory, and the bookkeeping of launching thousands of small operations one after another. @sec-measure measures both. A GPU doing decode for one user is a very large engine idling.
 
 That idle capacity is the opening that serving systems exploit. If decoding for one user leaves most of the GPU unused, then decoding for many users in the same pass costs little extra time, which is the batching of @sec-batching. Much of inference at scale is about filling that spare capacity without making any single user wait.
 
-Before moving on, notice something that did *not* happen. A decode step with 8,192 tokens of context cost nearly the same as one with 128. The model has to take the whole context into account to choose the next token, so why is a step not sixty times slower when the context is sixty times longer? It would be, if nothing were done about it. The reason it is not is called the KV cache, and @sec-kv takes it apart.
+Before moving on, notice something that did *not* happen. A decode step with 8,192 tokens of context took {{< var spark.pf.p8192.decode_ms >}} ms, and one with 128 took {{< var spark.pf.p128.decode_ms >}} ms. The context grew sixty-four times and the step did not even double. The model has to take the whole context into account to choose the next token, so why is a step not sixty-four times slower? It would be, if nothing were done about it. The reason it is not is called the KV cache, and @sec-kv takes it apart.
 
 ## What changes at scale
 
@@ -121,6 +123,26 @@ Four pressures on one GPU. Improving one usually costs another.
 These goals collide. Serving many users in the same pass raises throughput and lowers the cost of each answer, but each of those users now shares the GPU with the others, so their tokens arrive a little more slowly, and all of their conversations hold memory at the same time. Push throughput too hard and latency suffers. Protect latency too carefully and expensive hardware sits idle.
 
 There is no setting that wins on all four. Inference at scale is the practice of deciding, for a particular product, how much of one to give up for another, and then building a system that makes that trade on purpose instead of by accident. The measurements in this chapter are the raw material for those decisions: what a pass costs, how prefill differs from decode, and how much of the GPU a single user leaves unused.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A request pastes in a 2,000-token report and asks for a one-word verdict. Which number decides how it feels?"}
+The time to first token. Nearly all of the work is the prefill of the long prompt, and the answer is over after one or two decode steps, so the time per output token hardly matters.
+:::
+
+::: {.callout-note collapse="true" title="TTFT is 50 ms and TPOT is 25 ms. How long until the last token of a 200-token answer?"}
+The first token arrives after 50 ms and each of the other 199 takes 25 ms: 50 + 199 * 25 = 5,025 ms, about five seconds. Nearly all of it is decode.
+:::
+
+::: {.callout-note collapse="true" title="Why can prefill work on all its tokens at once while decode cannot?"}
+Every token of the prompt is known before the pass begins, so the GPU can process them side by side. During decode, each token is part of the input for the next one, so it has to exist before the next pass can start.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: a decode step carries one token and prefill carries thousands, so a decode step must be thousands of times quicker than a prefill."}
+A pass has fixed costs that do not shrink with the number of tokens: the model still walks through every layer and reads every weight. In the measurements of this chapter a decode step for one token took about as long as the prefill of a short prompt. Counted per token, that makes decode the slow phase, not the quick one.
+:::
 
 ## What to remember
 

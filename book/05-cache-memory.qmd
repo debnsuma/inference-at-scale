@@ -72,11 +72,11 @@ Apply the same idea to the KV cache, and the result is called **PagedAttention**
 
 Finding a token is one division. With blocks of 4 rows, token 34 of a sequence lives in entry `34 // 4 = 8` of its table, at row `34 % 4 = 2` of whichever block that entry names. The sequence's own numbering is called **logical**, and the block's place in the pool is called **physical**. The table translates one into the other.
 
-The pool needs very little code. It keeps a stack of free blocks, and for each block a count of how many tables point at it. Until the section on sharing a prefix, that count is only ever 0 or 1.
+The pool needs very little code. It keeps a stack of free blocks, and for each block a count of how many tables point at it. Until @sec-c05-sharing, that count is only ever 0 or 1.
 
 {{< include _generated/code_c05_pool.html >}}
 
-The block table is hardly longer. Its one interesting method makes room for more tokens, and allocates only when the blocks it already has cannot hold them. The two lines about a shared tail also belong to the section on sharing.
+The block table is hardly longer. Its one interesting method makes room for more tokens, and allocates only when the blocks it already has cannot hold them. The two lines about a shared tail also belong to @sec-c05-sharing.
 
 {{< include _generated/code_c05_append.html >}}
 
@@ -140,7 +140,7 @@ The loop below is what happens then. The newest sequence is evicted, which a sch
 
 {{< include _generated/code_c05_grow.html >}}
 
-In this run that happened {{< var c05.paged.preempted >}} times, and {{< var c05.paged.redone >}} token rows had to be computed a second time, which is {{< var c05.paged.redone_pct >}}% of the tokens generated. The server keeps a small share of its blocks back as headroom so that this stays rare, and that headroom is the "free" slice in @fig-c05-shares. Lower it and more sequences fit, but more of them are thrown out half-finished. An engine can also move an evicted sequence's blocks out to ordinary memory and bring them back when there is room, which trades the recomputation for two copies, a choice that @sec-preempt measures.
+In this run that happened {{< var c05.paged.preempted >}} times, and {{< var c05.paged.redone >}} token rows had to be computed a second time, a number equal to {{< var c05.paged.redone_pct >}}% of the tokens the run generated. The server keeps a small share of its blocks back as headroom so that this stays rare, and that headroom is the "free" slice in @fig-c05-shares. Lower it and more sequences fit, but more of them are thrown out half-finished. An engine can also move an evicted sequence's blocks out to ordinary memory and bring them back when there is room, which trades the recomputation for two copies, a choice that @sec-preempt measures.
 
 These counts are a ceiling set by memory, as in @sec-kv: they assume the GPU can compute a step for that many sequences without slowing down. So the last check uses real tokens. A small transformer with random weights serves {{< var c05.spark.eng.requests >}} requests out of a pool of blocks on the GPU, once with each policy, and the script compares every answer and times every pass.
 
@@ -155,13 +155,15 @@ Now read the lines about time, because they do not say what the count of passes 
 | {{< var spark.name >}} | {{< var c05.spark.eng.slab.passes >}} | {{< var c05.spark.eng.paged.passes >}} | {{< var c05.spark.eng.slab.ms >}} ms | {{< var c05.spark.eng.paged.ms >}} ms | {{< var c05.spark.eng.slab.s >}} s | {{< var c05.spark.eng.paged.s >}} s |
 | {{< var a100.name >}} | {{< var c05.a100.eng.slab.passes >}} | {{< var c05.a100.eng.paged.passes >}} | {{< var c05.a100.eng.slab.ms >}} ms | {{< var c05.a100.eng.paged.ms >}} ms | {{< var c05.a100.eng.slab.s >}} s | {{< var c05.a100.eng.paged.s >}} s |
 
+: Decode passes and time for the same {{< var c05.spark.eng.requests >}} requests under both policies. {tbl-colwidths="[22,13,13,13,13,13,13]"}
+
 On the {{< var a100.name >}}, a decode pass costs almost the same whether it carries {{< var c05.a100.eng.slab.batch >}} sequences or {{< var c05.a100.eng.paged.batch >}}. This is the idle capacity that @sec-intro found in every decode step: the pass is mostly fixed cost, so the extra sequences ride along nearly free. Fewer passes then means less time, and the whole run finishes {{< var c05.a100.eng.time_gain >}} times sooner. It is not sooner by the full factor of the passes, because every request still needs a prefill pass of its own, and those are the same in both runs.
 
-On the {{< var spark.name >}} the same code tells a different story. A pass with twice the sequences took {{< var c05.spark.eng.pass_cost >}} times as long, so the time spent decoding barely moved and neither did the total. On that machine a pass of this small model is not mostly fixed cost. It is mostly work that grows with every sequence added: reading that sequence's rows, and before that copying them out of the pool, a cost the last section of this chapter measures.
+On the {{< var spark.name >}} the same code tells a different story. A pass with twice the sequences took {{< var c05.spark.eng.pass_cost >}} times as long, so the time spent decoding barely moved and neither did the total. On that machine a pass of this small model is not mostly fixed cost. It is mostly work that grows with every sequence added: the arithmetic of attention over that sequence's rows, and before it the copy that gathers those rows out of the pool, a cost that @sec-c05-costs measures on its own.
 
 Both results are worth keeping in mind together. Paging supplies room for more sequences. Room turns into tokens per second only where a pass has capacity to spare.
 
-## Sharing a prefix
+## Sharing a prefix {#sec-c05-sharing}
 
 The count of tables that point at a block has so far been 0 or 1. Letting it go higher buys something that slabs could never offer.
 
@@ -243,7 +245,7 @@ Prompt tokens that needed no prefill, by how much cache the index may keep.
 
 With room to keep everything, the tree finds {{< var c05.px.tree_best >}}% of all prompt tokens already in the cache and the block hashes {{< var c05.px.hash_best >}}%. The gap between them is the part of a block lost at the end of every match, and it is small. The size of the cache matters far more than the choice of index: with {{< var c05.px.budget_least >}} tokens of cache the tree finds {{< var c05.px.tree_least >}}% and the hashes {{< var c05.px.hash_least >}}%, because a prefix that was forgotten cannot be found by any index. At the tighter budgets the two trade places by a point or so, since they forget in different units, whole runs against single blocks. This share of prompt tokens served from the cache is the number to watch on a running server. When it falls, either the cache has become too small for the traffic or the traffic has stopped repeating itself.
 
-## What paging costs
+## What paging costs {#sec-c05-costs}
 
 Paging has three prices. The first was over-commitment and the evictions it leads to. The other two are the table itself and the size of a block.
 
@@ -265,6 +267,8 @@ Gathering made the step about {{< var c05.spark.read.b16.ratio >}} times as slow
 | blocks of 1 | {{< var c05.spark.read.b1.ms >}} ms | {{< var c05.spark.read.b1.ratio >}}x | {{< var c05.a100.read.b1.ms >}} ms | {{< var c05.a100.read.b1.ratio >}}x |
 | blocks of 16 | {{< var c05.spark.read.b16.ms >}} ms | {{< var c05.spark.read.b16.ratio >}}x | {{< var c05.a100.read.b16.ms >}} ms | {{< var c05.a100.read.b16.ratio >}}x |
 | blocks of 256 | {{< var c05.spark.read.b256.ms >}} ms | {{< var c05.spark.read.b256.ratio >}}x | {{< var c05.a100.read.b256.ms >}} ms | {{< var c05.a100.read.b256.ratio >}}x |
+
+: One attention step by cache layout, on both machines. {tbl-colwidths="[24,19,19,19,19]"}
 
 A serving engine built around paging does not gather. Its attention kernel is written to take the block table as an input and walk it, reading each block where it lies, so that the extra cost is a jump to a new address once per block instead of a copy of everything (@sec-attention-kernels builds such a read). That kernel is real engineering work, which is why the technique is named after attention and not after an allocator. The measurement above is the price of doing without one, and every decode pass of the serving run paid it.
 

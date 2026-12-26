@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bookkit import charts
 from bookkit.svg import ROW, Fig
 
 
@@ -39,7 +40,9 @@ def attention(cached: bool) -> Fig:
         cache_y = t_bot + 66
         last = cache_y + 7 * ROW - ROW / 2
         f.rect(XK - 100, cache_y - 46, XV + 108 - (XK - 100), 7 * ROW + 46 + 50, "f-panel")
-        f.text(XK + 14, cache_y + 7 * ROW + 40, "KV cache, kept between steps", "f-lbl small")
+        # Centred between the two wires that leave the panel, so it touches neither.
+        f.text((XK + XV) / 2, cache_y + 7 * ROW + 40, "the KV cache",
+               "f-lbl small", "middle")
         with f.step(2):
             for X, name in ((XK, "K"), (XV, "V")):
                 f.tensor(X - 48, cache_y, "d", "S", name, rows=7, cached=6, stack=True, wl_dx=-30)
@@ -64,9 +67,10 @@ def attention(cached: bool) -> Fig:
     j_y = o_y + hn + 52
     f_y = j_y + 17 + 34
     with f.step(4):
-        f.wire([(408 if cached else 436, s_y), (XV - 60, s_y)])
+        ow = 120 if cached else 84  # a narrow box leaves the arrow room beside the S label
+        f.wire([(408 if cached else 436, s_y), (XV - ow / 2, s_y)])
         f.wire([(XV, src_bot), (XV, s_y - 17)])
-        f.op(XV, s_y, "weights * V" if cached else "A * V", 120)
+        f.op(XV, s_y, "weights * V" if cached else "A * V", ow)
         f.wire([(XV, s_y + 17), (XV, o_y - 1)])
         f.tensor(XV - 48, o_y, "d", hd, "o" if cached else "O", rows=n, stack=True, name_pos="left",
                  wl_dx=-30)
@@ -83,6 +87,29 @@ def attention(cached: bool) -> Fig:
         f.swatch(30, j_y, "f-cell cached", "a token may look here")
         f.swatch(30, j_y + 26, "f-cell mask", "masked: the future")
     f.h = f_y + hn + 34
+    return f
+
+
+def value_label(f: Fig, x: float, y: float, text: str) -> None:
+    """A number above a bar, on a white patch so that a grid line never runs through it."""
+    w = 7.1 * len(text) + 6
+    f.o.append(f'<rect x="{x - w / 2:g}" y="{y - 11:g}" width="{w:g}" height="14" '
+               'fill="var(--white)"/>')
+    f.text(x, y, text, "f-tick strong", "middle")
+
+
+def bars(label, xlabels, values, ylabel, xlabel, texts=None, ymax=None) -> Fig:
+    """A bar chart like charts.bar_chart, with the value above each bar kept clear of the grid."""
+    ymax = ymax or charts.nice_max(max(values))
+    f, (x0, x1, y0, y1) = charts._frame(label, ylabel, xlabel, ymax)
+    slot = (x1 - x0) / len(values)
+    texts = texts or [f"{v:.0f}" for v in values]
+    for i, (lab, v, text) in enumerate(zip(xlabels, values, texts, strict=True)):
+        bh = (y0 - y1) * v / ymax
+        bx = x0 + i * slot + slot * 0.22
+        f.rect(bx, y0 - bh, slot * 0.56, bh, "f-bar")
+        value_label(f, bx + slot * 0.28, y0 - bh - 7, text)
+        f.text(bx + slot * 0.28, y0 + 18, lab, "f-tick", "middle")
     return f
 
 

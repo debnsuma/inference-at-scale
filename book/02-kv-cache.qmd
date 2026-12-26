@@ -6,7 +6,7 @@ Left to itself, a language model rereads everything it has written before adding
 
 ## A loop that repeats itself
 
-@sec-intro ended on a puzzle. To choose the next token, the model must take the whole conversation so far into account. Yet a decode step with eight thousand tokens of context took about as long as one with a hundred. Something is saving the model from redoing its work. To appreciate what, it helps to first see the work being redone.
+@sec-intro ended on a puzzle. To choose the next token, the model must take the whole conversation so far into account. Yet a decode step with eight thousand tokens of context took less than twice as long as one with a hundred. Something is saving the model from redoing its work. To appreciate what, it helps to first see the work being redone.
 
 So set the trick aside and generate text in the plainest way possible. Hand the model the sequence. Take its prediction for the next token. Glue that token onto the end. Hand the model the longer sequence, and continue.
 
@@ -38,7 +38,7 @@ $$\text{positions} = N * P + \frac{N * (N - 1)}{2}$$
 
 while the number of distinct positions is only $P + N - 1$. Try a realistic case: a prompt of 1,000 tokens and an answer of 500. The loop pushes about 625,000 positions through the model to produce text that contains 1,500.
 
-It is worse than a count of positions suggests, because a position is not a fixed amount of work. Inside the model, every token looks at every token before it, so a pass over [S]{.dS} tokens costs roughly $\dS * \dS$ in that part of the computation. Each step is more expensive than the last, and generating $N$ tokens this way costs on the order of $N * N * N$. Double the length of the answer and the work goes up eightfold.
+It is worse than a count of positions suggests, because a position is not a fixed amount of work. Most of the model treats each token separately, and that part of a pass over [S]{.dS} tokens costs in proportion to [S]{.dS}. But there is one place inside the model where every token looks at every token before it, and that part costs roughly $\dS * \dS$. Each step is more expensive than the last. Added up over an answer of $N$ tokens, the first part costs on the order of $N * N$ and the second on the order of $N * N * N$. While sequences are short the first part is the larger one, and doubling the length of the answer quadruples the work. Once they are long the second takes over, and doubling the length multiplies the work by eight.
 
 To remove the waste we have to know precisely which results repeat from one step to the next. That means opening the model and looking at the one place where tokens interact with each other.
 
@@ -72,11 +72,13 @@ The results are then cut into [H]{.dH} **heads**, each of width [d]{.dd}. Each h
 
 $$A = \text{softmax}\left(\frac{Q * K^\top}{\sqrt{\dd}} + M\right)$$
 
-Row $i$ of $A$ holds the weights token $i$ gives to every token, and they add up to 1. The term $M$ is the **causal mask**. A model that is predicting what comes next must not be allowed to peek at later tokens, so the mask removes every entry in which a token would look forward. That is the grey triangle in the figure. Token 0 can see only itself. Token 1 can see tokens 0 and 1. The last token can see everything.
+The **softmax** turns each row of scores into positive weights that add up to 1, with the largest scores taking most of the weight. Dividing by $\sqrt{\dd}$ first keeps the scores in a range where the weight does not all land on a single token. So row $i$ of $A$ holds the weights token $i$ gives to every token. The term $M$ is the **causal mask**. A model that is predicting what comes next must not be allowed to peek at later tokens, so the mask removes every entry in which a token would look forward. That is the grey triangle in the figure. Token 0 can see only itself. Token 1 can see tokens 0 and 1. The last token can see everything.
 
 Finally each token collects its weighted blend of values:
 
 $$O = A * V$$
+
+The last box of the figure tidies up: the [H]{.dH} heads are joined back into one row of [D]{.dD} numbers for each token and multiplied by one more learned matrix, $W_O$. That output is what the rest of the layer works on.
 
 Now comes the observation on which this whole chapter rests. Put two facts together.
 
@@ -120,7 +122,7 @@ One decode step with a KV cache. Everything computed in this step is a single ro
 
 A natural question is why queries are not cached too. The answer is that nobody ever asks for an old query again. A query is a token's own question, used once, at the moment that token is processed. Keys and values are different: every later token will read them.
 
-Count what was saved. Without the cache, a step at length [S]{.dS} compared [S]{.dS} queries with [S]{.dS} keys, about $\dS * \dS$ comparisons. With it, the step compares one query with [S]{.dS} keys. And every other part of the model, which treats tokens separately, now runs on one token instead of all of them. Over a whole answer, the cost falls from the order of $N * N * N$ to the order of $N * N$.
+Count what was saved. Without the cache, a step at length [S]{.dS} compared [S]{.dS} queries with [S]{.dS} keys, about $\dS * \dS$ comparisons. With it, the step compares one query with [S]{.dS} keys. And every other part of the model, which treats tokens separately, now runs on one token instead of all of them. Over an answer of $N$ tokens, attention falls from the order of $N * N * N$ to the order of $N * N$, and the rest of the model from the order of $N * N$ to $N$.
 
 ## The loop, with a cache
 
@@ -138,7 +140,7 @@ There is one claim here that should not be taken on trust. A cache stores result
 
 {{< include _generated/out_equivalence.html >}}
 
-The tokens are identical. The scores behind them differ only in the last digits, which is ordinary floating-point rounding: the same arithmetic done in a different order. And the model did {{< var tiny.eq_ratio >}} times less work. The same comparison runs as an automated test every time the code in the code repository changes, so the claim cannot quietly stop being true.
+The tokens are identical. The scores behind them differ only in the last digits, which is ordinary floating-point rounding: the same arithmetic done in a different order. And the model did {{< var tiny.eq_ratio >}} times less work. The same comparison is one of the tests in the code repository (`make test` runs them), so the claim cannot quietly stop being true.
 
 ## What it buys: time per token
 
@@ -152,7 +154,9 @@ Counting positions in a toy model is a prediction. Now measure the real thing. T
 Without the cache, each token costs more the longer the context is. With it, the cost stays nearly flat. Measured on the {{< var spark.name >}}.
 :::
 
-Read the "without the cache" lines from top to bottom. Every time the context doubles, the time for one token roughly doubles too. At 8,192 tokens each new token takes most of a second, which would make a chat unusable. The "with the cache" lines barely move. This is the flat decode line that looked so puzzling at the end of @sec-intro. The final column confirms that both ways produced the same text.
+Read the "without the cache" lines from top to bottom. From 1,024 tokens on, every time the context doubles, the time for one token roughly doubles too. It doubles and does not quadruple, because at these lengths the part of the model that treats tokens separately is still the larger share of a pass. At 8,192 tokens each new token takes most of a second, which would make a chat unusable. The "with the cache" lines move far less: from {{< var spark.kv.c256.cache >}} ms to {{< var spark.kv.c8192.cache >}} ms while the context grows thirty-two times. This is the nearly flat decode line that looked so puzzling at the end of @sec-intro.
+
+The last line of each block compares the tokens the two loops chose. In this run they agreed on all {{< var kvsame.steps >}} tokens at {{< var spark.kv.agree >}} on the {{< var spark.name >}}, and at {{< var a100.kv.agree >}} on the {{< var a100.name >}}. In exact arithmetic they would always agree, and the small model above, in 32-bit numbers, did. This model keeps its numbers in 16 bits. The two loops do the same sums in a different order, so their scores differ in the last digits, and in 16 bits the last digits are coarse. When two candidate tokens are almost tied, that is enough to tip the choice, and from that token on the two texts go their own ways. If a run of this script reports fewer identical tokens at some context, that is what happened. Neither text is wrong: each is what the model writes within its own rounding. @sec-smaller meets the same effect when it compares texts.
 
 The same script on a much larger GPU tells a slightly different story, and the difference is instructive.
 
@@ -164,9 +168,9 @@ The same script on a much larger GPU tells a slightly different story, and the d
 | 4,096 | {{< var spark.kv.c4096.no >}} ms | {{< var spark.kv.c4096.cache >}} ms | {{< var spark.kv.c4096.speedup >}}x | {{< var a100.kv.c4096.no >}} ms | {{< var a100.kv.c4096.cache >}} ms | {{< var a100.kv.c4096.speedup >}}x |
 | 8,192 | {{< var spark.kv.c8192.no >}} ms | {{< var spark.kv.c8192.cache >}} ms | {{< var spark.kv.c8192.speedup >}}x | {{< var a100.kv.c8192.no >}} ms | {{< var a100.kv.c8192.cache >}} ms | {{< var a100.kv.c8192.speedup >}}x |
 
-On the {{< var a100.name >}}, at 256 tokens, the cache appears to do nothing at all: the two columns are almost equal. It would be easy to conclude from that row that the cache is unimportant on fast hardware. That would be the wrong lesson. A GPU of that size can process a few hundred tokens of a small model in parallel almost as quickly as it processes one. At that scale the time of a pass is set by fixed costs, not by how much arithmetic there is to do, so doing 256 times too much arithmetic costs almost nothing extra. The waste is real. It is simply hidden inside capacity that was idle anyway.
+On the {{< var a100.name >}}, at 256 tokens, the cache appears to do nothing at all: the two columns are almost equal. It would be easy to conclude from that row that the cache is unimportant on fast hardware. That would be the wrong lesson. A GPU of that size can process a few hundred tokens of a small model in parallel almost as quickly as it processes one. At that scale the time of a pass is set by fixed costs, not by how much arithmetic there is to do (@sec-measure finds out what they are), so doing 256 times too much arithmetic costs almost nothing extra. The waste is real. It is simply hidden inside capacity that was idle anyway.
 
-Once the context is long enough to keep the whole GPU busy, the waste surfaces, and from there the gap doubles each time the context doubles, exactly as on the smaller machine. With a larger model the gap would open sooner. This is a pattern worth remembering whenever a benchmark shows that an optimisation "makes no difference": check whether the hardware was busy enough for the difference to show.
+Once the context is long enough to keep the whole GPU busy, the waste surfaces, and from there the gap doubles each time the context doubles, much as on the smaller machine. This is a pattern worth remembering whenever a benchmark shows that an optimisation "makes no difference": check whether the hardware was busy enough for the difference to show.
 
 ## What it costs: memory
 
@@ -222,7 +226,7 @@ A model's weights are loaded onto the GPU once and are shared by everyone who us
 
 $$\text{users} = \frac{\text{GPU memory} - \text{weights} - \text{reserve}}{\text{cache bytes per user}}$$
 
-The last script of the chapter does this sum for whatever machine it runs on.
+The reserve is a tenth of the memory, kept free for the working tensors of a pass and for the software that runs the model. The last script of the chapter does this sum for whatever machine it runs on.
 
 {{< include _generated/out_capacity.html >}}
 

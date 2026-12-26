@@ -270,6 +270,13 @@ def keyed(f: Fig, names) -> Fig:
     return f
 
 
+def clear_labels(f: Fig) -> Fig:
+    """Give the value labels of a chart a white edge, so that a grid line behind one does not cut it."""
+    edge = ' style="paint-order:stroke;stroke:var(--white);stroke-width:4px;stroke-linejoin:round"'
+    f.o = [s.replace('class="f-tick strong"', 'class="f-tick strong"' + edge) for s in f.o]
+    return f
+
+
 def figures(result) -> dict:
     tiny = result("spark", CH, "01_pool_runs_dry")
     cost = result("a100", CH, "03_recompute_or_swap")["rows"]
@@ -281,7 +288,7 @@ def figures(result) -> dict:
     return {
         "c13_choices": choices(),
         "c13_machines": machines(max(r["in_pinned_gb_s"] for r in cost)),
-        "c13_comeback": grouped(
+        "c13_comeback": clear_labels(grouped(
             "Time to bring one sequence back, by context length",
             [f"{r['tokens']:,}" for r in cost],
             [("recompute", [r["recompute_ms"] for r in cost], "f-bar ink"),
@@ -289,7 +296,7 @@ def figures(result) -> dict:
               "f-cell waste"),
              ("swap, pinned memory", [r["out_pinned_ms"] + r["in_pinned_ms"] for r in cost],
               "f-bar")],
-            "milliseconds, out and back", "tokens in the context"),
+            "milliseconds, out and back", "tokens in the context")),
         "c13_time_split": time_split(over),
         "c13_headroom": keyed(charts.line_chart(
             "Time spent bringing sequences back, by admission headroom",
@@ -306,12 +313,12 @@ def figures(result) -> dict:
             "tokens per second", "share of the pool kept free at admission", end_labels=False),
             ["recompute", "swap"]),
         "c13_layers": layers_figure(off, 7),
-        "c13_offload": grouped(
+        "c13_offload": clear_labels(grouped(
             "Time per token with part of the cache in host memory",
             [str(r["offloaded"]) for r in off["rows"]],
             [("A100 server", [r["ms"] for r in off["rows"]], "f-bar"),
              ("DGX Spark", [r["ms"] for r in off_spark["rows"]], "f-bar ink")],
-            "ms per generated token", f"layers, of {off['layers']}, with their cache in host memory"),
+            "ms per generated token", f"layers, of {off['layers']}, with their cache in host memory")),
         "c13_preempt_flow": flow("What the server does when the pool is dry", [
             ("Who needs a block?", "sequences whose last block is full"),
             ("Is the pool short?", "more blocks needed than free"),

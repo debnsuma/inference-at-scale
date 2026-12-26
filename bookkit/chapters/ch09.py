@@ -49,6 +49,11 @@ def num(v: float) -> str:
     return f"{v:,.0f}" if v >= 1000 else f"{v:.3g}"
 
 
+def ms(v: float) -> str:
+    """A time in a table column: whole numbers from 100 up, one decimal from 10, two below."""
+    return f"{v:,.0f}" if v >= 100 else f"{v:.1f}" if v >= 10 else f"{v:.2f}"
+
+
 # figures
 
 def score_table() -> Fig:
@@ -297,13 +302,17 @@ def animations(result) -> dict:
 
 PANELS = {
     "c09_tiled": ("c09_walk_still", "code/09-attention-kernels/tiled_attention.py", "tiled_attention",
-                  {1: ["for i in range", "# One tile of queries", "q = Q[", "T = q.shape",
-                       "m = torch.full_like", "total = torch.zeros", "acc = torch.zeros"],
-                   2: ["# Tiles of keys", "for j in range", "k = K[", "v = V["],
-                   3: ["# (T, T): all", "scores = q @", "ahead = pos", "scores = scores.masked_fill"],
-                   4: ["m_new = ", "shrink = ", "p = torch.exp", "total = total * shrink",
+                  {1: ["for i in range", "# One tile of queries", "# and three running values",
+                       "# for each of its rows", "q = Q[", "T = q.shape", "# largest score so far",
+                       "m = torch.full_like", "# sum of exp(score - m)", "total = torch.zeros",
+                       "# blend of values", "acc = torch.zeros"],
+                   2: ["# Tiles of keys", "# From i + T on", "# in the future", "for j in range",
+                       "k = K[", "v = V["],
+                   3: ["# (T, T): all", "# there are right now", "scores = q @", "ahead = pos",
+                       "scores = scores.masked_fill"],
+                   4: ["m_new = ", "# old sums", "shrink = ", "p = torch.exp", "total = total * shrink",
                        "acc = acc * shrink", "m = m_new"],
-                   5: ["out[..., i:i + T"]}, "even"),
+                   5: ["# divide once", "out[..., i:i + T"]}, "even"),
 }
 
 LISTINGS = {
@@ -350,11 +359,11 @@ def variables(result) -> dict:
         for row in gpu["rows"]:
             e = {"table_gb": num(row["table_bytes"] / GB),
                  "inputs_mb": num(row["inputs_bytes"] / MB),
-                 "kernel_mb": num(row["kernel_bytes"] / MB), "kernel_ms": num(row["kernel_ms"]),
-                 "tiled_mb": num(row["tiled_bytes"] / MB), "tiled_ms": num(row["tiled_ms"]),
+                 "kernel_mb": num(row["kernel_bytes"] / MB), "kernel_ms": ms(row["kernel_ms"]),
+                 "tiled_mb": num(row["tiled_bytes"] / MB), "tiled_ms": ms(row["tiled_ms"]),
                  "tiled_slower": num(row["tiled_ms"] / row["kernel_ms"])}
             if "plain_ms" in row:
-                e |= {"plain_gb": num(row["plain_bytes"] / GB), "plain_ms": num(row["plain_ms"]),
+                e |= {"plain_gb": num(row["plain_bytes"] / GB), "plain_ms": ms(row["plain_ms"]),
                       "plain_tables": f"{row['plain_bytes'] / row['table_bytes']:.1f}",
                       "speedup": num(row["plain_ms"] / row["kernel_ms"]),
                       "memory_ratio": f"{row['plain_bytes'] / row['kernel_bytes']:,.0f}",

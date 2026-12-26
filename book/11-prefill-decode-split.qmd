@@ -82,7 +82,7 @@ Here is the same thing as code, using the ordinary model of @sec-kv, loaded twic
 One request on two GPUs, and the function that carries it out.
 :::
 
-The middle step is the new one, and it is short.
+`pick` reads the likeliest next token from the last row of the scores, and `decode` is the loop of @sec-kv: one token in, one token out, with the cache. The middle step is the new one, and it is short.
 
 {{< include _generated/code_c11_move_cache.html >}}
 
@@ -96,11 +96,13 @@ On a machine with one GPU there is nothing to hand over to, and the script says 
 
 {{< include _generated/out_c11_spark.html >}}
 
+Every script from here to the end of the chapter needs two GPUs, and the last one four, so all of them do the same on the {{< var spark.name >}}. The numbers that follow come from the {{< var a100.name >}}.
+
 ## What the handoff costs
 
-The copy is the price of the split. Start with a prediction. The two GPUs of the {{< var a100.name >}} used here are joined by NVLink, a direct GPU to GPU connection that on this machine carries roughly 250 GB every second. At that rate {{< var c11.hand.mb >}} MB should cross in about a millisecond.
+The copy is the price of the split, and the run above put it at {{< var c11.hand.move >}} ms. That was one copy, timed once, so it deserves a closer look. The two GPUs of the {{< var a100.name >}} used here are joined by NVLink, a direct GPU to GPU connection. If such a link carries a few hundred gigabytes every second, {{< var c11.hand.mb >}} MB should cross in about a millisecond.
 
-The next script times the copy for prompts from 256 to 8,192 tokens, three ways. The first is the loop above: every layer's $K$ and $V$, one tensor at a time. The second packs the same bytes into one tensor first and copies that. The third takes the route a careless implementation takes without noticing: GPU 0 to the host's main memory, and from there to GPU 1. Beside each it prints the time of the prefill that produced the cache.
+The next script measures it with more care. It warms up, repeats every copy five times and keeps the middle time, for prompts from 256 to 8,192 tokens, three ways. The first is the loop above: every layer's $K$ and $V$, one tensor at a time. The second packs the same bytes into one tensor first and copies that. The third takes the route a careless implementation takes without noticing: GPU 0 to the host's main memory, and from there to GPU 1. Beside each it prints the time of the prefill that produced the cache.
 
 {{< include _generated/out_c11_transfer.html >}}
 
@@ -112,7 +114,7 @@ For each prompt length: the time to compute the cache, and the time to copy it b
 
 **Over a direct link the copy is a sliver.** For the longest prompt, moving {{< var c11.tr.s8192.mb >}} MB takes {{< var c11.tr.s8192.direct >}} ms, which is {{< var c11.tr.s8192.share >}}% of the {{< var c11.tr.s8192.prefill >}} ms the prefill took. In @fig-c11-transfer the marigold bars are hard to see at all. On this hardware the handoff is close to free.
 
-**Small caches are dominated by overhead, not by bytes.** The cache is {{< var c11.tr.tensors >}} separate tensors, and each copy has a fixed cost of launching it, whatever its size. For the shortest prompt the tensor by tensor copy takes {{< var c11.tr.s256.direct >}} ms while the same bytes as one tensor take {{< var c11.tr.s256.one_piece >}} ms. Only as one piece, and only for the larger caches, does the measured rate climb to the {{< var c11.tr.s8192.one_rate >}} GB/s that the link can carry. A serving system that moves many small caches should pack them.
+**Small caches are dominated by overhead, not by bytes.** The cache is {{< var c11.tr.tensors >}} separate tensors, and each copy has a fixed cost of launching it, whatever its size. For the shortest prompt the tensor by tensor copy takes {{< var c11.tr.s256.direct >}} ms while the same bytes as one tensor take {{< var c11.tr.s256.one_piece >}} ms. Only as one piece, and only for the larger caches, does the measured rate climb to {{< var c11.tr.s8192.one_rate >}} GB/s, which is what the link can carry. That also settles the prediction: as one piece, the {{< var c11.hand.mb >}} MB of a 2,048-token prompt cross in {{< var c11.tr.s2048.one_piece >}} ms, and tensor by tensor in {{< var c11.tr.s2048.direct >}} ms. The {{< var c11.hand.move >}} ms of the handoff script was one copy timed once, the first of that size the two GPUs had made. A serving system that moves many small caches should pack them.
 
 **The route matters more than the link.** Through the host's memory the same bytes travel at about {{< var c11.tr.s8192.host_rate >}} GB/s, and the copy for the longest prompt takes {{< var c11.tr.s8192.host >}} ms, which is {{< var c11.tr.s8192.host_share >}}% of the prefill. The GPUs and the link are unchanged. The bytes have simply been made to stop in ordinary memory on the way. A fast link that the software does not use is no link at all.
 
@@ -134,7 +136,7 @@ Moving the cache of a 4,096-token prompt, against computing it again. The two ma
 
 @fig-c11-links puts numbers on it for a prompt of 4,096 tokens, whose cache is {{< var c11.tr.s4096.mb >}} MB and whose prefill takes {{< var c11.tr.s4096.prefill >}} ms. Between two servers joined by a 10 gigabit network, the bytes alone would need {{< var c11.tr.s4096.net10 >}} ms. For this model on this GPU, splitting prefill and decode across such a network would be slower than not splitting at all.
 
-The balance shifts with the model and the GPU, and it helps to see why. The size of the cache grows with the number of layers and the width of the key and value heads. The work of a prefill grows with the number of *weights*, which rises much faster as models get larger. A model with ten times the weights takes roughly ten times as long to read a prompt, and its cache is perhaps two or three times the size. So large models tip the test towards moving, and small models on fast GPUs, like the one measured here, tip it towards recomputing. A slower GPU has the same effect as a larger model: the {{< var spark.name >}} reads prompts more slowly than one GPU of the {{< var a100.name >}}, writing about {{< var c11.spark.cache_gb_per_s >}} GB of cache per second by the same measure, so a correspondingly slower link would already be worth using there.
+The balance shifts with the model and the GPU, and it helps to see why. The size of the cache grows with the number of layers and the width of the key and value heads. The work of a prefill grows with the number of *weights*, which rises much faster as models get larger. A model with ten times the weights takes roughly ten times as long to read a prompt, and its cache is perhaps two or three times the size. So large models tip the test towards moving, and small models on fast GPUs, like the one measured here, tip it towards recomputing. A slower GPU has the same effect as a larger model: the {{< var spark.name >}} reads prompts more slowly than one GPU of the {{< var a100.name >}}, writing about {{< var c11.spark.cache_gb_per_s >}} GB of cache per second when it reads one prompt of {{< var c11.spark.prompt >}} tokens in the first script, so a correspondingly slower link would already be worth using there.
 
 ## Sending fewer bytes
 
@@ -182,15 +184,21 @@ To measure a split service the chapter needs a small serving engine, of the kind
 
 {{< include _generated/code_c11_move_slots.html >}}
 
-Around it sits a loop that plays a list of timed requests through the pools.
+Around it sits a loop that plays a list of timed requests through the pools. Each time round, the loop asks which GPU could start a pass soonest, and runs that pass. It has two branches. The first is a prefill pass, and it is the whole of what a prefill GPU does for a request.
 
 ::: {#fig-c11-serve .column-page-right}
 {{< include _generated/panel_c11_serve.html >}}
 
-What happens to one request in a split service, and the two branches of the loop that do it: a prefill pass with its handoff, and a decode pass.
+What happens to one request on a prefill GPU, and the branch of the serving loop that does it.
 :::
 
-Blocks 1 to 4 happen once for each request, on a prefill GPU. The copy in block 4 is timed like any other work: the prefill GPU is busy until it ends, and the decode GPU may not use the cache before it has landed. Block 5 is the whole life of a decode GPU. Every pass gives each conversation it holds one more token, and a conversation whose cache lands in the middle of a pass joins the next one.
+The four blocks happen once for each request. `p_start` is the moment the pass begins and `done` the moment it ends, so the first token is stamped with `done`. `load` counts the conversations a decode GPU holds or is about to receive. The copy in block 4 is timed like any other work: the prefill GPU is busy until `landed`, and the decode GPU may not use the cache before then.
+
+The other branch is the whole life of a decode GPU.
+
+{{< include _generated/code_c11_decode_pass.html >}}
+
+Every pass gives each conversation the GPU holds one more token. A conversation whose cache lands in the middle of a pass joins the next one, and one that has written its last token gives its slot back.
 
 One point about method. A single Python program drives all the GPUs here, one pass at a time. Each pass is run and timed for real, and each GPU keeps a clock of its own that advances by the time of its own passes. The result is the timeline the GPUs would produce side by side, built from measured pieces.
 

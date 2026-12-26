@@ -62,7 +62,7 @@ Where does a slow tail come from, when every decode step takes the same time? Fr
 
 {{< include _generated/code_c03_replay.html >}}
 
-Two choices in that experiment are worth naming, because both change the answer. The arrivals are **open-loop**: requests come when they come, whether or not the server has finished the earlier ones, which is how real users behave. The other kind of load generator is **closed-loop**: a fixed number of clients, each of which sends its next request only after the previous answer has arrived. A closed loop slows itself down whenever the server slows down, so it can never build the queue that real traffic builds, and it reports tails that are far too kind. And every timing is **warm**. The first passes through a freshly loaded model pay one-time costs (memory is allocated, libraries are loaded, kernels are chosen), so each script in this book runs a few passes before the clock starts and throws them away. A **cold** start is worth measuring too, but as its own number, since it is what the first user after a restart experiences.
+Two choices in that experiment are worth naming, because both change the answer. The arrivals are **open-loop**: requests come when they come, whether or not the server has finished the earlier ones, which is how real users behave. The other kind of load generator is **closed-loop**: a fixed number of clients, each of which sends its next request only after the previous answer has arrived. A closed loop slows itself down whenever the server slows down, so it can never build the queue that real traffic builds, and it reports tails that are far too kind. And every timing is **warm**. The first passes through a freshly loaded model pay one-time costs (memory is allocated, libraries are loaded, the fastest routines are chosen), so each script in this book runs a few passes before the clock starts and throws them away. A **cold** start is worth measuring too, but as its own number, since it is what the first user after a restart experiences.
 
 Served alone, a request takes {{< var c03.spark.service_s >}} seconds on average, so this server can finish at most {{< var c03.spark.capacity >}} requests per second. The "load" at the start of each line of Part 2 is the share of that capacity being used. Every line is the same stream of requests, only arriving closer together.
 
@@ -98,7 +98,7 @@ Picture a kitchen with one very fast cook and one assistant who fetches ingredie
 
 For a GPU the two top speeds are these.
 
-- The **compute rate** is how many arithmetic operations it can perform each second. One operation is one multiplication or one addition of two numbers, and the customary unit is the **FLOP**, for floating-point operation.
+- The **compute rate** is how many arithmetic operations it can perform each second. One operation is one multiplication or one addition of two numbers, and the customary unit is the **FLOP**, for floating-point operation. A billion of them is a GFLOP and a trillion a TFLOP, which is how the outputs below write them.
 - The **memory bandwidth** is how many bytes each second it can move between its memory and the circuits that do the arithmetic.
 
 And the property of the "recipe" that decides between them is the **arithmetic intensity**: the number of operations performed for each byte moved.
@@ -125,7 +125,7 @@ The roofline of the {{< var spark.name >}}, drawn from its two measured limits, 
 
 The {{< var spark.name >}} moves {{< var c03.spark.bandwidth >}} GB per second and performs {{< var c03.spark.compute >}} trillion operations per second, so its two limits meet at about {{< var c03.spark.ridge >}} operations per byte. Now read the times in the output. One row takes {{< var c03.spark.roof_b1_ms >}} ms. Sixty-four rows take {{< var c03.spark.roof_b64_ms >}} ms. That is sixty-four times the arithmetic in the same time, because for all of those passes the time is simply the time to read {{< var c03.spark.roof_gb >}} GB of weights, at {{< var c03.spark.roof_b1_gbs >}} GB per second. The cook was waiting. Only when the intensity passes the point where the limits meet does the time begin to grow with the number of rows, and from there the machine holds close to its compute rate.
 
-The two limits are themselves measurements, and they move by a few percent from one run to the next, which is why a point can sit a little above the line and why later scripts in this chapter print slightly different values for them. On this machine the GPU shares its memory with the processor, so anything else the machine is doing shows up in the bandwidth.
+The two limits are themselves measurements, and they move by a few percent from one run to the next, which is why a point can sit a little above the line and why later scripts in this chapter print slightly different values for them.
 
 Keep that flat stretch of times in mind. Everything useful in the rest of the chapter comes out of it.
 
@@ -143,7 +143,7 @@ That gives a prediction about the two workloads of @sec-intro. Prefill carries t
 How much of the machine's compute rate each kind of pass puts to use, on the {{< var spark.name >}}.
 :::
 
-The prediction holds at both ends. A prefill of {{< var c03.spark.prefill_tokens >}} tokens does its arithmetic at {{< var c03.spark.prefill_tflops >}} trillion operations per second, {{< var c03.spark.prefill_compute >}}% of the rate the machine reached on a bare matrix product. A pass through a model is not only matrix products. It also normalises, applies activation functions and scores attention, and none of those is as efficient, so a real model does not get to 100%. But the pass is plainly pressed against the arithmetic limit, and its time grows with every token added. Prefill is compute-bound: to make it faster one needs a faster GPU, more GPUs, or less arithmetic.
+The prediction holds at both ends. A prefill of {{< var c03.spark.prefill_tokens >}} tokens does its arithmetic at {{< var c03.spark.prefill_tflops >}} trillion operations per second, {{< var c03.spark.prefill_compute >}}% of the rate the machine reached on a bare matrix product. A real model does not get to 100%, because a pass is not only matrix products: it also normalises, applies activation functions and scores attention, and none of those is as efficient. But the pass is plainly pressed against the arithmetic limit, and its time grows with every token added. Prefill is compute-bound: to make it faster one needs a faster GPU, more GPUs, or less arithmetic.
 
 These two shares have names. The share of the compute rate that a model's arithmetic achieves is its **model FLOPs utilisation**, or MFU. The share of the memory bandwidth that its bytes account for is its **model bandwidth utilisation**, or MBU. Prefill is a high-MFU workload. Now look at the decode step.
 
@@ -223,7 +223,7 @@ Each of the costs just found has the same shape: it is paid once for a step, wha
 Timing one decode step that carries [B]{.dB} sequences.
 :::
 
-The function builds [B]{.dB} sequences (they hold the same text, which does not affect the timing), fills [B]{.dB} caches with one prefill as in @sec-kv, warms up, and then times a step that takes [B]{.dB} tokens in and gives [B]{.dB} tokens out. The step produced [B]{.dB} tokens, so the throughput is [B]{.dB} divided by the step time.
+The function builds [B]{.dB} sequences (they hold the same text, which does not affect the timing), fills [B]{.dB} caches with one prefill as in @sec-kv, warms up, and then times a step that takes [B]{.dB} tokens in and gives [B]{.dB} tokens out, so the throughput is [B]{.dB} divided by the step time.
 
 {{< include _generated/out_c03_batch.html >}}
 
@@ -241,7 +241,7 @@ With 64 sequences in the pass, the step takes {{< var c03.spark.b64_slower >}} t
 Tokens per second from one GPU, all sequences together, on the {{< var spark.name >}}.
 :::
 
-Two details of the output deserve a comment. The step for two sequences ({{< var c03.spark.b2_ms >}} ms) is no slower than the step for one ({{< var c03.spark.b1_ms >}} ms), and on this machine it is usually a little faster. The work did not shrink. A product of a matrix with a single row is handed to a different library routine than a product with several rows, and here the single-row routine is the slower of the two. And beyond 64 the step time does start to climb: at {{< var c03.spark.last_batch >}} sequences a step takes {{< var c03.spark.last_ms >}} ms, {{< var c03.spark.last_slower >}} times the step for one. The batch is no longer free. @sec-c03-envelope works out what it is paying for.
+Two details of the output deserve a comment. The step for two sequences ({{< var c03.spark.b2_ms >}} ms) is no slower than the step for one ({{< var c03.spark.b1_ms >}} ms), and on this machine it is usually a little faster. The work did not shrink. The likely cause sits in the library: a product of a matrix with a single row can be handed to a different routine than a product with several rows, and here the single-row case appears to be the slower of the two. The scripts of this chapter time whole steps and do not isolate that routine, so treat it as the probable explanation and not a measured one. And beyond 64 the step time does start to climb: at {{< var c03.spark.last_batch >}} sequences a step takes {{< var c03.spark.last_ms >}} ms, {{< var c03.spark.last_slower >}} times the step for one. The batch is no longer free. @sec-c03-envelope works out what it is paying for.
 
 The one-at-a-time server of the queueing experiment was leaving almost all of this on the table. On the {{< var a100.name >}}, where the step is almost all overhead, the result is more extreme still: at {{< var c03.a100.last_batch >}} sequences a step takes {{< var c03.a100.last_slower >}} times as long as for one, and the GPU delivers {{< var c03.a100.last_tps >}} tokens per second.
 
@@ -269,7 +269,7 @@ Read the first line with the formula beside it. For one sequence the overhead is
 
 The output is also a statement about *why* the step time climbs with the batch. The compute term is only {{< var c03.spark.pred_b64_compute >}} ms at 64 sequences and {{< var c03.spark.pred_last_compute >}} ms at {{< var c03.spark.last_batch >}}: the arithmetic of a few hundred tokens is still well inside what the GPU can do. The term that grows is memory, from {{< var c03.spark.pred_b1_memory >}} ms for one sequence to {{< var c03.spark.pred_last_memory >}} ms for {{< var c03.spark.last_batch >}}, and the weights have not changed. The growth is the caches. Every sequence has a cache of its own, and every one of them is moved on every step. With contexts longer than the 64 tokens used here the cache traffic overtakes the weights at much smaller batches, which is one more reason the KV cache of @sec-kv sits at the centre of serving.
 
-The envelope is not exact, and two of its simplifications account for most of what is left. It adds the overhead to the data time as if the two could never overlap, where in reality Python goes on launching kernels while the GPU is still busy with earlier ones. That pushes the prediction a little high. And it knows nothing about the slower routine for a single row, which pushes the prediction for one sequence the other way.
+The envelope is not exact, and two of its simplifications account for most of what is left. It adds the overhead to the data time as if the two could never overlap, where in reality Python goes on launching kernels while the GPU is still busy with earlier ones. That pushes the prediction a little high. And it knows nothing about the slower single-row case, which pushes the prediction for one sequence the other way.
 
 ## Latency against throughput
 
@@ -281,11 +281,9 @@ Put the two axes that matter on one chart: what each user feels against what the
 Each point is a batch size. Moving right, the GPU delivers more. Moving up, every user waits longer between tokens. Measured on the {{< var spark.name >}}.
 :::
 
-From one sequence to 64 the output of the GPU grows {{< var c03.spark.b64_gain >}} times while the gap between a user's tokens goes from {{< var c03.spark.b1_ms >}} ms to {{< var c03.spark.b64_ms >}} ms. On this stretch throughput is nearly free, which is why every serving system batches before it does anything else (@sec-batching).
+The chart has two stretches. Up to 64 sequences the points run almost level: throughput is nearly free, which is why every serving system batches before it does anything else (@sec-batching). Then the line turns upward. At {{< var c03.spark.last_batch >}} sequences the GPU delivers {{< var c03.spark.last_gain >}} times what it gave one user, but each user now receives {{< var c03.spark.last_each >}} tokens per second where a lone user received {{< var c03.spark.b1_tps >}}. More throughput is being bought with everyone's latency.
 
-Then the line turns upward. At {{< var c03.spark.last_batch >}} sequences the GPU delivers {{< var c03.spark.last_tps >}} tokens per second, {{< var c03.spark.last_gain >}} times what it gave one user, but each user now receives {{< var c03.spark.last_each >}} tokens per second where a lone user received {{< var c03.spark.b1_tps >}}. More throughput is being bought with everyone's latency.
-
-Three things can end the free stretch. The first is memory traffic from the caches, which is what the envelope found at work here. The second is arithmetic: once a pass carries more operations per byte than the point where the two limits of the machine meet, it is compute-bound, its time grows in proportion to the batch, and tokens per second stop rising. The third arrives first on many real systems: [B]{.dB} sequences need room for [B]{.dB} caches, and @sec-kv showed how quickly those fill a GPU.
+Three things can end the free stretch. The first is memory traffic from the caches, which is what the envelope found at work here. The second is arithmetic: once a pass carries more operations per byte than the point where the two limits of the machine meet, its time grows in proportion to the batch and tokens per second stop rising. The third arrives first on many real systems: [B]{.dB} sequences need room for [B]{.dB} caches, and @sec-kv showed how quickly those fill a GPU.
 
 Throughput is also what turns into money, by one division. A GPU costs the same for every hour it runs, so
 
@@ -306,12 +304,12 @@ Five limits, and the kind of technique that moves each one.
 :::
 
 - **The fixed cost of a step** is addressed by getting more out of each launch: batching spreads one set of launches over many tokens (@sec-batching), and compiled graphs (@sec-overhead) or a serving engine written in a compiled language remove launches and the Python between them.
-- **Reading the weights** is addressed by moving fewer bytes for each token. Quantisation stores a weight in 8 or 4 bits where this chapter used 16 (@sec-weights), a smaller model has fewer weights, and batching or methods that produce several tokens from one pass (@sec-speculative) share one reading among more tokens.
-- **The arithmetic**, which limits prefill and very large batches, is addressed by doing less of it, reusing the cache of a prompt prefix seen before (@sec-prefix-reuse), by moving fewer bytes around it, with attention kernels that stay in fast memory (@sec-attention-kernels), or by dividing it among several GPUs (@sec-multi-gpu).
+- **Memory traffic** is addressed by moving fewer bytes for each token. Most of the bytes are weights: quantisation stores a weight in 8 or 4 bits where this chapter used 16 (@sec-weights), a smaller model has fewer of them, and batching or methods that produce several tokens from one pass (@sec-speculative) share one reading among more tokens. On long prompts attention adds traffic of its own, large tables of scores that are written to memory and read back, and attention kernels that stay in fast memory avoid it without changing the arithmetic (@sec-attention-kernels).
+- **The arithmetic**, which limits prefill and very large batches, is addressed by doing less of it, reusing the cache of a prompt prefix seen before (@sec-prefix-reuse), or by dividing it among several GPUs (@sec-multi-gpu).
 - **Memory for the caches** limits the batch long before the time of a step does, as @sec-kv showed. It is addressed by storing fewer keys and values, in fewer bits (@sec-smaller), in small pages so that none is wasted (@sec-paging).
 - **Waiting in line** produces the tail. It is addressed by scheduling: requests join and leave a running batch at every step, work that would make everyone late is refused or delayed (@sec-scheduling), and replicas are added under sustained load (@sec-fleet).
 
-Read from right to left, the list is a warning. A technique helps only when the limit it addresses is the one in force. Quantising the weights of a model whose decode step is all launch overhead buys memory and no speed. A faster GPU does nothing for a step that is waiting for Python. Measure first, and the choice of technique mostly makes itself.
+Read from right to left, the figure is a warning. A technique helps only when the limit it addresses is the one in force. Quantising the weights of a model whose decode step is all launch overhead buys memory and no speed. A faster GPU does nothing for a step that is waiting for Python. Measure first, and the choice of technique mostly makes itself.
 
 ## Check yourself
 

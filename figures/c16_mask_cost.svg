@@ -63,7 +63,7 @@
 .f-axis { stroke: var(--ink); stroke-width: 1.2; }
 .f-rule { stroke: var(--grid); stroke-width: 1; stroke-dasharray: 3 4; }
 .f-tick { font-family: var(--font-mono); font-size: 11.5px; fill: var(--mute); }
-.f-tick.strong { fill: var(--ink); font-weight: 600; }
+.f-tick.strong { fill: var(--ink); font-weight: 600; paint-order: stroke; stroke: var(--white); stroke-width: 4px; stroke-linejoin: round; }
 .f-series { fill: none; stroke-width: 2.6; }
 .f-series.a { stroke: var(--ink); } .f-series.b { stroke: var(--accent); }
 .f-dot.a { fill: var(--ink); } .f-dot.b { fill: var(--accent); }
@@ -79,4 +79,4 @@
 .f-edge.e1 { stroke: var(--dim-1); } .f-dim.d1 { fill: var(--dim-1); }
 .f-edge.eP { stroke: var(--dim-P); } .f-dim.dP { fill: var(--dim-P); }
 .f-edge.eG { stroke: var(--dim-G); } .f-dim.dG { fill: var(--dim-G); }
-</style><rect width="700" height="118" fill="var(--bg)"/><defs><marker id="f-ah" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 Z" class="f-head"/></marker></defs><text x="230" y="29" class="f-lbl small" text-anchor="end">one decode step (the model)</text><rect x="240" y="12" width="270" height="24" rx="0" class="f-bar ink"/><text x="520" y="29" class="f-tick strong" text-anchor="start">24.8 ms</text><text x="230" y="63" class="f-lbl small" text-anchor="end">mask worked out on the spot</text><rect x="240" y="46" width="265.383" height="24" rx="0" class="f-bar"/><text x="515.383" y="63" class="f-tick strong" text-anchor="start">24.3 ms</text><text x="230" y="97" class="f-lbl small" text-anchor="end">mask looked up in the table</text><rect x="240" y="80" width="1.5" height="24" rx="0" class="f-bar"/><text x="251.5" y="97" class="f-tick strong" text-anchor="start">0.038 ms</text></svg>
+</style><rect width="700" height="118" fill="var(--bg)"/><defs><marker id="f-ah" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 Z" class="f-head"/></marker></defs><text x="230" y="29" class="f-lbl small" text-anchor="end">one decode step (the model)</text><rect x="240" y="12" width="270" height="24" rx="0" class="f-bar ink"/><text x="520" y="29" class="f-tick strong" text-anchor="start">24.9 ms</text><text x="230" y="63" class="f-lbl small" text-anchor="end">mask worked out on the spot</text><rect x="240" y="46" width="239.328" height="24" rx="0" class="f-bar"/><text x="489.328" y="63" class="f-tick strong" text-anchor="start">22.1 ms</text><text x="230" y="97" class="f-lbl small" text-anchor="end">mask looked up in the table</text><rect x="240" y="80" width="1.5" height="24" rx="0" class="f-bar"/><text x="251.5" y="97" class="f-tick strong" text-anchor="start">0.062 ms</text></svg>

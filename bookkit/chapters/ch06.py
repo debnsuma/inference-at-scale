@@ -180,6 +180,29 @@ def layer_strip(r: dict) -> Fig:
     return f
 
 
+def percent_chart(title, xlabels, values, ylabel, xlabel) -> Fig:
+    """A bar chart of percentages. The axis is marked up to 100 and the plot is a little
+    taller than that, so that the label of a bar near 100 has room above it."""
+    w, h, top = 600, 320, 112
+    f = Fig(w, h, title)
+    x0, x1, y0, y1 = 66, w - 24, h - 56, 34
+    for v in (0, 25, 50, 75, 100):
+        y = y0 - (y0 - y1) * v / top
+        f.line(x0, y, x1, y, "f-rule")
+        f.text(x0 - 8, y + 4, v, "f-tick", "end")
+    f.line(x0, y0, x1, y0, "f-axis")
+    f.text(x0 - 46, 16, ylabel, "f-tick")
+    f.text((x0 + x1) / 2, h - 10, xlabel, "f-tick", "middle")
+    slot = (x1 - x0) / len(values)
+    for i, (lab, v) in enumerate(zip(xlabels, values, strict=True)):
+        bh = (y0 - y1) * v / top
+        bx = x0 + i * slot + slot * 0.22
+        f.rect(bx, y0 - bh, slot * 0.56, bh, "f-bar")
+        f.text(bx + slot * 0.28, y0 - bh - 7, f"{v:.0f}", "f-tick strong", "middle")
+        f.text(bx + slot * 0.28, y0 + 18, lab, "f-tick", "middle")
+    return f
+
+
 def legend_chart(title, xlabels, series, ylabel, xlabel, names) -> Fig:
     """A line chart with a legend in the corner in place of labels at the line ends."""
     f = charts.line_chart(title, xlabels, series, ylabel, xlabel, end_labels=False)
@@ -234,12 +257,11 @@ def figures(result) -> dict:
             [100 * r["attention_moved"] for r in q["rows"]],
             "% of attention moved", "bits per value (rot: rotated before quantising)",
             fmt="{:.1f}"),
-        "c06_choices": charts.bar_chart(
+        "c06_choices": percent_chart(
             "Next-token choices that agree with the 16-bit cache",
             [SHORT[r["label"]] for r in gen["rows"]],
             [100 * r["choices_kept"] for r in gen["rows"]],
-            "% of choices kept", "bits per value (rot: rotated before quantising)",
-            fmt="{:.0f}"),
+            "% of choices kept", "bits per value (rot: rotated before quantising)"),
         "c06_users": charts.bar_chart(
             "Users that fit at 4,096 tokens of context, by cache format",
             ["16, a head each", "16, shared", "8", "K8 V4", "4"],
@@ -268,12 +290,14 @@ def animations(result) -> dict:
 
 PANELS = {
     "c06_grouped": ("c06_grouped_flow", "code/06-smaller-cache/gqa.py", "GroupedAttention.forward",
-                    {1: ["self.W_q(x)", "self.W_k(x)", "self.W_v(x)"],
+                    {1: ["self.W_q(x)", "self.W_k(x)", "self.W_v(x)", "q = q.transpose",
+                         "k = k.transpose", "v = v.transpose"],
                      2: ["cache is not None", "torch.cat", "S = k.shape"],
-                     3: ["# Query heads 0..g-1", "q = q.reshape", "keys = k.unsqueeze",
-                         "values = v.unsqueeze"],
-                     4: ["scores =", "future =", "weights =", "out = weights"],
-                     5: ["out = out.reshape", "return self.W_o"]}, "code-wide"),
+                     3: ["q = q.reshape", "keys = k.unsqueeze", "values = v.unsqueeze"],
+                     4: ["scores = q @", "future = ", "scores.masked_fill_", "weights =",
+                         "out = weights"],
+                     5: ["out = out.flatten", "out = out.reshape", "return self.W_o"]},
+                    "code-wide"),
 }
 
 LISTINGS = {

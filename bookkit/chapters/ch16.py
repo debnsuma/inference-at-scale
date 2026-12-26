@@ -25,6 +25,8 @@ def pct(share: float) -> str:
     v = share * 100
     if v < 0.00005:
         return "0"
+    if 99.5 <= v < 99.95:  # nearly all is not all: do not round it up to 100
+        return f"{math.floor(v * 10) / 10:.1f}"
     return f"{v:.0f}" if v >= 10 else f"{v:.1f}" if v >= 1 else f"{v:.2f}" if v >= 0.01 else f"{v:.4f}"
 
 
@@ -177,6 +179,11 @@ def beam_frame(small: dict, prompt: str, k: int) -> Fig:
     for c in range(n - 1, 0, -1):
         winner[c - 1] = trace[c]["parent"][winner[c]]
     final = k > n
+    for c in range(min(k, n), n):  # places the search has not reached yet
+        for b in range(W):
+            f.rect(x0 + c * (cw + 18), y0 + b * pitch, cw, ch, "f-cell mask")
+    if k == 0:
+        f.wire([(114, y0 + pitch + 14), (x0 - 2, y0 + pitch + 14)])
     for c in range(min(k, n)):
         step = trace[c]
         x = x0 + c * (cw + 18)
@@ -192,7 +199,7 @@ def beam_frame(small: dict, prompt: str, k: int) -> Fig:
             if c == min(k, n) - 1:
                 f.text(x + cw / 2, y + ch + 15, f"{step['total'][b]:.2f}", "f-tick strong", "middle")
     f.text(14, f.h - 8, "a number under a box is the log-probability of that whole beam; "
-           "a dashed box was dropped", "f-lbl small mute")
+           "a dashed box was dropped; grey is still to come", "f-lbl small mute")
     return f
 
 
@@ -373,12 +380,71 @@ OUTPUTS = {
     "c16_distributions": (MAIN, CH, "01_distributions"),
     "c16_generate": (MAIN, CH, "02_generate"),
     "c16_sampler_cost": (MAIN, CH, "03_sampler_cost"),
-    "c16_beam_quality": (MAIN, CH, "04_beam_search", ("Part one", "8 beams | log")),
+    "c16_beam_quality": (MAIN, CH, "04_beam_search", ("Part one", "log-probability of this text")),
     "c16_beam_cost": (MAIN, CH, "04_beam_search", ("Part two", "context 2048 | 8 beams")),
-    "c16_constrained": (MAIN, CH, "05_constrained_output", ("grammar:", "asked for a poem")),
+    "c16_constrained": (MAIN, CH, "05_constrained_output",
+                        ("grammar:", "match the grammar exactly: 1 of 1")),
     "c16_constrained_cost": (MAIN, CH, "05_constrained_output",
                              ("one decode step, 1 sequence", "steps where the grammar left")),
 }
+
+
+def _beam_caution(q: dict) -> str:
+    """The sentence about the rows between 1 and 8 beams, written from what the run found."""
+    two, four = f"{q[2]['total_logp']:.2f}", f"{q[4]['total_logp']:.2f}"
+    logps = [q[w]["total_logp"] for w in sorted(q)]
+    if all(a <= b for a, b in zip(logps, logps[1:], strict=False)):
+        return (f"Two beams reached {two} and four beams {four}. In this run every wider beam "
+                "found a likelier text, and nothing guarantees that")
+    return (f"Two beams reached {two} and four beams {four}, and more beams did not always "
+            "mean a likelier text")
+
+
+def _check_prose(v: dict, raw: dict) -> None:
+    """Stop the build if a rerun has made a sentence of the chapter false."""
+    gen, cost, beam, con = raw["gen"], raw["cost"], raw["beam"], raw["con"]
+    rows = gen["rows"]
+    q = {r["width"]: r for r in beam["quality"]}
+    c = {(r["context"], r["width"]): r for r in beam["cost"]}
+    b1, b32 = cost["rows"][0], cost["rows"][-1]
+    claims = {
+        "greedy repeats itself and the penalty stops it":
+            rows[0]["repeated_trigrams"] > 0.1 > rows[1]["repeated_trigrams"]
+            and rows[1]["mean_logp"] < rows[0]["mean_logp"],
+        "temperature 1.5 alone is far less likely than temperature 1":
+            rows[3]["mean_logp"] < rows[2]["mean_logp"] - 3,
+        "top-k rescues temperature 1.5 and top-p does far less":
+            rows[4]["mean_logp"] > rows[3]["mean_logp"] + 3 and rows[5]["mean_logp"] < rows[4]["mean_logp"] - 3
+            and rows[5]["choices"] > 1000,
+        "the whole chain is a few percent of a step for one sequence":
+            b1["samplers"]["all of them"] < 0.05 * b1["forward_ms"],
+        "top-p is the dearest filter in a batch, and far dearer on the CPU":
+            max(b32["samplers"], key=b32["samplers"].get) in ("top-p 0.9, draw", "all of them")
+            and b32["top_p_cpu_ms"] > 5 * b32["samplers"]["top-p 0.9, draw"],
+        "a sort grows faster with the batch than the model's pass":
+            b32["samplers"]["top-p 0.9, draw"] / b1["samplers"]["top-p 0.9, draw"]
+            > 3 * b32["forward_ms"] / b1["forward_ms"],
+        "eight beams find a likelier text than greedy": q[8]["total_logp"] > q[1]["total_logp"] + 1,
+        "the cache is held once per beam": abs(c[(2048, 8)]["cache_bytes"] / c[(2048, 1)]["cache_bytes"] - 8) < 0.01,
+        "the reorder and the pass grow with the context":
+            c[(2048, 8)]["reorder_ms"] > 2 * c[(256, 8)]["reorder_ms"]
+            and c[(2048, 8)]["step_ms"] > c[(256, 8)]["step_ms"],
+        "shared blocks are barely more than one sequence":
+            c[(2048, 8)]["blocks_shared"] < 1.15 * c[(2048, 1)]["blocks_own"],
+        "free samples fail by a code fence or by line breaks, and by nothing else":
+            sum(t.lstrip().startswith("```") for t in con["free"]["texts"]) == con["samples"] - con["free"]["parse"]
+            and sum("\n" in t for t in con["free"]["texts"]) == con["samples"] - con["free"]["match"],
+        "the mask makes every sample match and free sampling does not":
+            con["held"]["match"] == con["samples"] > con["free"]["match"],
+        "the walk costs about a decode pass or more, the lookup almost nothing":
+            con["slow"]["mask_ms"] > 0.5 * con["fast"]["step_ms"]
+            and con["fast"]["mask_ms"] < 0.02 * con["fast"]["step_ms"],
+        "tens of thousands of tokens are legal inside the name":
+            max(s["allowed"] for s in con["fast"]["log"]) > 20000,
+    }
+    false = [name for name, holds in claims.items() if not holds]
+    if false:
+        raise SystemExit(f"chapter 16 ({v}) says things the results no longer show: {false}")
 
 
 def variables(result) -> dict:
@@ -424,7 +490,8 @@ def variables(result) -> dict:
                      "small_width": beam["small"]["width"],
                      **{f"logp_w{w}": f"{r['total_logp']:.2f}" for w, r in q.items()},
                      "gain_w8": f"{q[8]['total_logp'] - q[1]['total_logp']:.2f}",
-                     "times_likelier": two_figures(math.exp(q[8]["total_logp"] - q[1]["total_logp"]))}
+                     "times_likelier": two_figures(math.exp(q[8]["total_logp"] - q[1]["total_logp"])),
+                     "caution": _beam_caution(q)}
         for r in beam["cost"]:
             base = next(b for b in beam["cost"] if b["context"] == r["context"] and b["width"] == 1)
             d["beam"][f"s{r['context']}_w{r['width']}"] = {
@@ -458,7 +525,12 @@ def variables(result) -> dict:
             "poem_legal": ("less than a millionth of" if con["poem"]["log"][0]["legal_mass"] < 1e-6
                            else pct(con["poem"]["log"][0]["legal_mass"]) + "% of"),
             "total_x": f"{1 + con['slow']['mask_ms'] / con['fast']['step_ms']:.1f}",
+            "free_fenced": sum(t.lstrip().startswith("```") for t in con["free"]["texts"]),
+            "free_lines": sum("\n" in t and not t.lstrip().startswith("```")
+                              for t in con["free"]["texts"]),
             "answer": con["fast"]["texts"][0]}
+        if m == MAIN:
+            _check_prose(m, {"gen": gen, "cost": cost, "beam": beam, "con": con})
         v[m] = d
     w = {f"t{str(T).replace('.', '_')}": {k: f"{p * 100:.0f}" for k, p in zip("abcd", softmax(WORKED, T), strict=True)}
          for T in (0.5, 1.0, 2.0)}

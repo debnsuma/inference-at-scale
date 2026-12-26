@@ -157,7 +157,7 @@ How often the model's most likely next token changed. From left to right the bar
 Perplexity on the same passage, with the same names. The first bar is the model in its original 16 bits.
 :::
 
-Start with the yardstick on the third line of the output, which is also the first bar of @fig-c14-changed. Nothing was rounded there. The weights are the original ones, and only the arithmetic was done in 32 bits instead of 16. The perplexity did not move, and still {{< var c14.whole.spark.changed32 >}}% of the choices changed. Those are positions where two candidate tokens were almost tied, so that the smallest disturbance decides between them. Every "choices changed" in this chapter should be read against that floor. A method that lands near it has changed the model about as much as doing the same sums in a different precision.
+Start with the yardstick on the third line of the output, which is also the first bar of @fig-c14-changed. Nothing was rounded there. The weights are the original ones, and only the arithmetic was done in 32 bits instead of 16. The perplexity did not move, and still {{< var c14.whole.spark.changed32 >}}% of the choices changed. Those are positions where two candidate tokens were almost tied, so that the smallest disturbance decides between them. The 16-bit format makes such ties common. It keeps eight significant binary digits, so its values between 16 and 32 are an eighth apart, and two candidates whose scores differ by less than that can come out exactly equal. Every "choices changed" in this chapter should be read against that floor. A method that lands near it has changed the model about as much as doing the same sums in a different precision.
 
 Eight bits with a step for each row lands there: {{< var c14.whole.spark.b8_row.changed >}}% of the choices, and a perplexity of {{< var c14.whole.spark.b8_row.ppl >}} against {{< var c14.whole.spark.base >}}. Eight bits with one step for each matrix does not. It stores the same number of bytes, and {{< var c14.whole.spark.b8_matrix.changed >}}% of the choices change. The 8-bit float sits between the two at {{< var c14.whole.spark.fp8.changed >}}%, in line with its larger error on the single matrix.
 
@@ -193,7 +193,7 @@ The middle line is the one to think about. Every row was given the clip that lea
 
 The 3-bit lines repeat the lesson with larger numbers: {{< var c14.cal.spark.b3_full.ppl >}} with the full range, {{< var c14.cal.spark.b3_data.ppl >}} with calibration. From broken to merely bad, by choosing one clip value for each of several hundred thousand rows with the help of {{< var c14.cal.spark.tokens >}} tokens of text.
 
-Stronger methods exist along the same line, and they are described here but not measured. Since the target is the output of a row, its weights need not be rounded independently: after one weight is rounded up, its neighbours can be nudged to cancel the error that caused on the recorded inputs, and so on along the row. Other methods rescale the columns that meet large inputs before rounding, so that those weights are kept more exactly.
+Stronger methods exist along the same line, and they are described here but not measured. Since the target is the output of a row, its weights need not be rounded independently: after one weight is rounded up, its neighbours can be nudged to cancel the error that caused on the recorded inputs, and so on along the row. The method known as GPTQ works this way. Other methods, AWQ among them, rescale the columns that meet large inputs before rounding, so that those weights are kept more exactly.
 
 ## Memory and speed, measured
 
@@ -217,16 +217,18 @@ Now the first two lines, where the GPU multiplies the stored format directly. Go
 
 Then the 8-bit and 4-bit lines. The memory falls and the time per token rises: the 8-bit model is {{< var c14.speed.spark.i8_slower >}} times slower than the 16-bit one, and the 4-bit model {{< var c14.speed.spark.i4_slower >}} times. The class above explains it. On every call it reads the small integers, writes a full 16-bit copy of the matrix into memory, and then the multiplication reads that copy. More bytes move for each token than in the 16-bit model, not fewer. The 4-bit version also has to pull every byte apart into two numbers.
 
-| Weights held as | Spark, GB | Spark, ms per token | Spark, prefill ms | A100, ms per token | A100, prefill ms |
+| Weights | GB | Spark, decode | Spark, prefill | A100, decode | A100, prefill |
 |---|---:|---:|---:|---:|---:|
-| 32-bit float | {{< var c14.speed.spark.f32.gb >}} | {{< var c14.speed.spark.f32.ms >}} | {{< var c14.speed.spark.f32.prefill >}} | {{< var c14.speed.a100.f32.ms >}} | {{< var c14.speed.a100.f32.prefill >}} |
-| 16-bit float | {{< var c14.speed.spark.f16.gb >}} | {{< var c14.speed.spark.f16.ms >}} | {{< var c14.speed.spark.f16.prefill >}} | {{< var c14.speed.a100.f16.ms >}} | {{< var c14.speed.a100.f16.prefill >}} |
-| 8-bit integer | {{< var c14.speed.spark.i8.gb >}} | {{< var c14.speed.spark.i8.ms >}} | {{< var c14.speed.spark.i8.prefill >}} | {{< var c14.speed.a100.i8.ms >}} | {{< var c14.speed.a100.i8.prefill >}} |
-| 4-bit integer | {{< var c14.speed.spark.i4.gb >}} | {{< var c14.speed.spark.i4.ms >}} | {{< var c14.speed.spark.i4.prefill >}} | {{< var c14.speed.a100.i4.ms >}} | {{< var c14.speed.a100.i4.prefill >}} |
+| [32-bit float]{style="white-space: nowrap;"} | {{< var c14.speed.spark.f32.gb >}} | {{< var c14.speed.spark.f32.ms >}} | {{< var c14.speed.spark.f32.prefill >}} | {{< var c14.speed.a100.f32.ms >}} | {{< var c14.speed.a100.f32.prefill >}} |
+| [16-bit float]{style="white-space: nowrap;"} | {{< var c14.speed.spark.f16.gb >}} | {{< var c14.speed.spark.f16.ms >}} | {{< var c14.speed.spark.f16.prefill >}} | {{< var c14.speed.a100.f16.ms >}} | {{< var c14.speed.a100.f16.prefill >}} |
+| [8-bit integer]{style="white-space: nowrap;"} | {{< var c14.speed.spark.i8.gb >}} | {{< var c14.speed.spark.i8.ms >}} | {{< var c14.speed.spark.i8.prefill >}} | {{< var c14.speed.a100.i8.ms >}} | {{< var c14.speed.a100.i8.prefill >}} |
+| [4-bit integer]{style="white-space: nowrap;"} | {{< var c14.speed.spark.i4.gb >}} | {{< var c14.speed.spark.i4.ms >}} | {{< var c14.speed.spark.i4.prefill >}} | {{< var c14.speed.a100.i4.ms >}} | {{< var c14.speed.a100.i4.prefill >}} |
+
+The table gives the bytes held, then for each machine the milliseconds of one decode step and of the prefill.
 
 So the question from the start of the chapter has two answers. Fewer bits always mean fewer bytes held, and that was measured. Fewer bytes moved for each token needs a multiplication that reads the small format directly: one that unpacks a few thousand weights at a time into the processor's own fast memory, uses them and moves on, without ever writing a 16-bit matrix. Plain PyTorch has no such operation. Libraries that provide one exist for this purpose, and their speed is not measured in this chapter. What is measured is the step from 32 to 16 bits, which shows the kind of gain on offer and where it stops.
 
-The same script on the {{< var a100.name >}} fills the right half of the table. There the decode step hardly changes between 32 and 16 bits, {{< var c14.speed.a100.f32.ms >}} and {{< var c14.speed.a100.f16.ms >}} ms. On that machine a step of this small model is nearly all fixed cost, as @sec-kv also found, so halving the bytes leaves nothing to shorten. Prefill, which is arithmetic, gets {{< var c14.speed.a100.prefill_f16_over_f32 >}} times faster. The integer versions pay for their conversion there as well.
+The same script on the {{< var a100.name >}} fills the right half of the table. There the decode step does not get shorter between 32 and 16 bits: {{< var c14.speed.a100.f32.ms >}} and {{< var c14.speed.a100.f16.ms >}} ms. On that machine a step of this small model is nearly all fixed cost, as @sec-kv also found, so halving the bytes leaves nothing to shorten. Prefill, which is arithmetic, gets {{< var c14.speed.a100.prefill_f16_over_f32 >}} times faster. The integer versions pay for their conversion there as well.
 
 The last lines of the output count how many tokens each version wrote before its text departed from the 16-bit model's: {{< var c14.speed.spark.f32.same >}} for the 32-bit model, {{< var c14.speed.spark.i8.same >}} for the 8-bit one and {{< var c14.speed.spark.i4.same >}} for the 4-bit one, out of {{< var c14.speed.spark.steps >}}. Read the first of those numbers before trusting the others. The 32-bit model has exactly the same weights, and one near-tie is enough to send its text another way. An exact match of generated text is a brittle score, which is why this chapter counts changed choices position by position instead.
 
@@ -239,7 +241,7 @@ The other kind rounds the activations too, so that a layer multiplies integers b
 - A **dynamic** range is measured on each input as it arrives. It always fits, and it costs a pass over the data before anything can be rounded.
 - A **static** range is measured once, on a calibration text, and fixed. It costs nothing when serving, and it is wrong whenever a real input goes beyond what the calibration text contained.
 
-The sixth script looks inside the feed-forward part of layer {{< var c14.act.layer >}}, at two tensors. The first comes straight out of the layer's gate function, which never returns a value below -0.28. It is the kind of one-sided tensor that an asymmetric grid is meant for.
+The sixth script looks inside the feed-forward part of layer {{< var c14.act.layer >}}, at two tensors. The feed-forward part multiplies its input by two matrices side by side, passes one of the two results through a smooth switch called SiLU (`F.silu` in the script), multiplies the two together, and hands the product to a third matrix. The script calls the switched result the gate. SiLU never returns a value below -0.28, however negative its input, so the gate is the kind of one-sided tensor that an asymmetric grid is meant for. One detail of the script should be said aloud: it leaves out the first token of each text, whose activations are many times larger than those of every other token and would otherwise set every range by itself.
 
 {{< include _generated/out_c14_activations.html >}}
 

@@ -59,11 +59,18 @@ figure.quarto-float figcaption .quarto-float-caption-label, .quarto-float-captio
 .ias-panel { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 20px; align-items: start; margin: 0.4rem 6px 0 0; }
 .ias-panel.code-wide { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.25fr); }
 .ias-panel.even { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+/* A diagram too wide to sit beside its code goes above it. */
+.ias-panel.stack { grid-template-columns: minmax(0, 1fr); }
+.ias-panel.stack .ias-fig { width: min(100%, 520px); justify-self: center; }
 @media (max-width: 1000px) { .ias-panel, .ias-panel.code-wide, .ias-panel.even { grid-template-columns: minmax(0, 1fr); } }
+/* On a wide screen there is empty space to the right of the text. A panel uses it, so its code wraps less. */
+@media (min-width: 1440px) { .ias-panel:not(.stack) { width: 930px; max-width: none; } }
+@media (min-width: 1640px) { .ias-panel:not(.stack) { width: 1020px; } }
 .ias-fig { padding: 12px; }
 .ias-cap { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 7px 12px; background: var(--ink); color: var(--bg); font-family: var(--font-mono); font-size: 0.72rem; }
 .ias-scope { color: var(--cached); }
-.ias-listing { font-family: var(--font-mono); font-size: 0.78rem; line-height: 1.8; padding: 10px 0; overflow-x: auto; }
+.ias-code { container-type: inline-size; }
+.ias-listing { font-family: var(--font-mono); font-size: clamp(0.66rem, calc((100cqw - 16px) / (var(--cols, 40) * 0.61 + 6.9)), 0.78rem); line-height: 1.8; padding: 10px 0; overflow-x: auto; }
 .ias-line { display: flex; white-space: pre-wrap; padding-right: 14px; border-left: 4px solid transparent; }
 /* A long line wraps under itself, so no code is ever hidden behind the edge of a card. */
 .ias-listing { text-align: left; }
@@ -81,7 +88,8 @@ figure.quarto-float figcaption .quarto-float-caption-label, .quarto-float-captio
 .t-kw { color: var(--syn-kw); font-weight: 600; } .t-fn { color: var(--syn-fn); } .t-str { color: var(--syn-str); }
 .t-num { color: var(--syn-num); } .t-com { color: var(--syn-com); font-style: italic; } .t-self { color: var(--syn-self); }
 .ias-code, .ias-term { margin: 0.4rem 6px 1.6rem 0; }
-.ias-term pre { margin: 0; padding: 0.8rem 1rem; font-family: var(--font-mono); font-size: 0.72rem; line-height: 1.6; background: var(--surface); color: var(--ink); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 0; }
+.ias-term pre { margin: 0; padding: 0.8rem 1rem; font-family: var(--font-mono); font-size: clamp(0.56rem, calc((100cqw - 2.1rem) / (var(--cols, 60) * 0.61)), 0.72rem); line-height: 1.6; background: var(--surface); color: var(--ink); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 0; }
+.ias-term { container-type: inline-size; }
 .ias-term .ias-cap span:first-child { color: var(--cached); }
 .ias-term .ias-scope { color: var(--bg); }
 .ias-panel .ias-code { margin: 0; }

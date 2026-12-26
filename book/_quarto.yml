@@ -7,6 +7,7 @@ book:
   subtitle: "How language models answer, from one token to many users, with code you can run"
   author: "Suman Debnath"
   repo-url: https://github.com/debnsuma/inference-at-scale
+  repo-subdir: book
   repo-actions: [source, issue]
   page-navigation: true
   sidebar:

@@ -39,6 +39,14 @@ def ms(v: float) -> str:
     return f"{v:.0f}" if v >= 100 else f"{v:.1f}"
 
 
+def agreement(kv: dict) -> str:
+    """At how many context lengths the cached and uncached loops chose the same tokens."""
+    words = ["none", "one", "two", "three", "four", "five", "six", "seven", "eight"]
+    same = sum(r["same_tokens"] == kv["steps"] for r in kv["rows"])
+    n = len(kv["rows"])
+    return f"all {words[n]} context lengths" if same == n else f"{words[same]} of the {words[n]} context lengths"
+
+
 def variables() -> dict:
     v: dict = {"model": result(PRIMARY, "02-kv-cache", "04_cache_memory")["model"]}
     for m, (_, pretty) in MACHINES.items():
@@ -59,13 +67,15 @@ def variables() -> dict:
                 "ms": ms(r["prefill_ms"]), "decode_ms": ms(r["decode_ms"]),
                 "rate": f"{r['prompt_tokens'] / r['prefill_ms'] * 1000:,.0f}",
                 "decode_rate": f"{1000 / r['decode_ms']:.0f}"} for r in pf["rows"]},
-            "kv": {f"c{r['context']}": {"no": ms(r["no_cache_mean_ms"]), "cache": ms(r["cache_mean_ms"]),
-                                         "speedup": f"{r['speedup']:.1f}"} for r in kv["rows"]},
+            "kv": {"agree": agreement(kv),
+                   **{f"c{r['context']}": {"no": ms(r["no_cache_mean_ms"]), "cache": ms(r["cache_mean_ms"]),
+                                           "speedup": f"{r['speedup']:.1f}"} for r in kv["rows"]}},
             "cap": {"weights_gb": f"{cap['weights_bytes'] / 2**30:.1f}",
                     "budget_gb": f"{(cap['total_bytes'] * (1 - cap['reserve']) - cap['weights_bytes']) / 2**30:.0f}",
                     **{f"u{r['context']}": r["users"] for r in cap["rows"]},
                     **{f"mb{r['context']}": f"{r['bytes_per_user'] / 2**20:,.0f}" for r in cap["rows"]}},
         }
+    v["kvsame"] = {"steps": result(PRIMARY, "02-kv-cache", "03_latency_benchmark")["steps"]}
     naive = result(PRIMARY, "02-kv-cache", "01_naive_loop")
     eq = result(PRIMARY, "02-kv-cache", "02_cache_equivalence")
     mem = result(PRIMARY, "02-kv-cache", "04_cache_memory")
@@ -113,12 +123,12 @@ def build_figures() -> dict[str, Fig]:
             [("no cache", [r["no_cache_mean_ms"] for r in kv], "a"),
              ("with cache", [r["cache_mean_ms"] for r in kv], "b")],
             "ms per generated token", "tokens already in the context"),
-        "model_bytes": charts.bar_chart(
+        "model_bytes": figures.bars(
             "KV cache bytes per token for several models",
             [m["model"] for m in mem["models"]],
             [m["bytes_per_token"] / 1024 for m in mem["models"]],
             "KB of cache per token", "model"),
-        "users": charts.bar_chart(
+        "users": figures.bars(
             "Concurrent users that fit, by context length",
             [f"{r['context']:,}" for r in cap], [r["users"] for r in cap],
             "users that fit", "tokens of context per user"),
@@ -145,8 +155,8 @@ FLOWS = {
 
 PANELS = {
     "journey": ("journey", "code/01-introduction/01_first_generation.py",
-                ("text = tok.apply_chat_template", "out = model(next_id"),
-                {1: ["apply_chat_template", "add_generation_prompt", "ids = tok("],
+                ("chat = [", "out = model(next_id"),
+                {1: ["chat = [", "apply_chat_template", "enable_thinking", "ids = tok("],
                  2: ["# Prefill", "model(ids, use_cache=True)"],
                  3: ["argmax"], 4: ["tok.decode", "print(piece", "pieces.append"],
                  5: ["# Decode", "model(next_id"]}, "code-wide"),
@@ -156,7 +166,7 @@ PANELS = {
     "decode_step": ("attention_cached", "code/02-kv-cache/tiny_gpt.py", "Attention.forward",
                     {1: ["self.W_q", "self.W_k", "self.W_v"],
                      2: ["cache is not None", "torch.cat"],
-                     3: ["T, S =", "scores", "future", "# Position i"],
+                     3: ["T, S =", "scores", "future", "# The T queries"],
                      4: ["out = weights", "B = x.shape", "out.transpose", "return self.W_o"]}, "even"),
     "cached_loop": ("cached_loop", "code/02-kv-cache/tiny_gpt.py", "generate_cached",
                     {1: ["# prefill"], 2: ["last = logits", "logits_per_step.append", "argmax"],
@@ -201,11 +211,6 @@ def raw(html: str) -> str:
 
 
 def main() -> None:
-    GEN.mkdir(parents=True, exist_ok=True)
-    SVG.mkdir(exist_ok=True)
-    for old in list(GEN.glob("*")) + list(SVG.glob("*.svg")):
-        old.unlink()
-
     figs = build_figures() | FLOWS | {"attention_cached": figures.attention(cached=True)}
     panels, listings, outputs, numbers = dict(PANELS), dict(LISTINGS), dict(OUTPUTS), variables()
     animations: dict = {}
@@ -219,21 +224,29 @@ def main() -> None:
             if clash:
                 raise SystemExit(f"{module.__name__} reuses the names {sorted(clash)}")
             target.update(extra)
+    # Everything is made in memory first, so a failure leaves the last good build in place.
+    files: dict[Path, str] = {}
     for name, fig in figs.items():
-        (SVG / f"{name}.svg").write_text(fig.standalone())
-        (GEN / f"fig_{name}.html").write_text(raw(f'<div class="ias-figure">{fig.inline()}</div>'))
+        files[SVG / f"{name}.svg"] = fig.standalone()
+        files[GEN / f"fig_{name}.html"] = raw(f'<div class="ias-figure">{fig.inline()}</div>')
     for name, frames in animations.items():
-        (GEN / f"anim_{name}.html").write_text(raw(player(frames)))
+        files[GEN / f"anim_{name}.html"] = raw(player(frames))
     for name, (fig, path, scope, steps, layout) in panels.items():
-        (GEN / f"panel_{name}.html").write_text(raw(panel(figs[fig].inline(), path, scope, steps, layout)))
+        files[GEN / f"panel_{name}.html"] = raw(panel(figs[fig].inline(), path, scope, steps, layout))
     for name, spec in outputs.items():
-        (GEN / f"out_{name}.html").write_text(raw(output(*spec)))
+        files[GEN / f"out_{name}.html"] = raw(output(*spec))
     for name, (path, scope) in listings.items():
-        (GEN / f"code_{name}.html").write_text(raw(listing(path, scope)))
-    (GEN / "head.html").write_text(page_head())
-    (BOOK / "_variables.yml").write_text(
-        "# Generated by bookkit.build from results/. Do not edit.\n"
-        + yaml.safe_dump(numbers, sort_keys=False))
+        files[GEN / f"code_{name}.html"] = raw(listing(path, scope))
+    files[GEN / "head.html"] = page_head()
+    files[BOOK / "_variables.yml"] = ("# Generated by bookkit.build from results/. Do not edit.\n"
+                                      + yaml.safe_dump(numbers, sort_keys=False))
+    GEN.mkdir(parents=True, exist_ok=True)
+    SVG.mkdir(exist_ok=True)
+    for old in list(GEN.glob("*")) + list(SVG.glob("*.svg")):
+        if old not in files:
+            old.unlink()
+    for path, text in files.items():
+        path.write_text(text)
     print(f"built {len(figs)} figures, {len(animations)} animations, {len(panels)} code panels, "
           f"{len(listings)} listings, {len(outputs)} outputs")
 

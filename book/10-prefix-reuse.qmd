@@ -87,7 +87,7 @@ One request served from the tree. Seven of its ten tokens are found on a path of
 1. **Find the longest cached prefix.** `match` walks the tree and splits the last node if the match ends inside it. Here the prompt agrees with a stored sequence up to the first `9`, so the node `9 9` is cut in two and the path ends after 7 tokens.
 2. **Pin the path.** From now until the request is finished, these nodes cannot be evicted.
 3. **Join the rows.** Each node on the path holds the rows of its own tokens. Laid end to end they are exactly the cache the model would have built by reading those 7 tokens itself.
-4. **Prefill the rest.** The model is handed the remaining tokens together with the joined rows. It computes [S]{.dS} minus 7 rows where it would have computed [S]{.dS}.
+4. **Prefill the rest.** The model is handed the remaining tokens together with the joined rows. It computes [S]{.dS} minus 7 rows where it would have computed [S]{.dS}. The helper `run` is one pass of the model over the tokens it is given, behind the rows in `past`.
 5. **Make room.** The new rows have to fit in the budget, so old leaves are evicted first if needed. The pinned path is safe.
 6. **Keep what was computed.** The new rows are hung below the path as a leaf, ready for the next request that begins this way. Then the path is unpinned.
 
@@ -103,7 +103,7 @@ How much time does a hit of a given length save? The work of a prefill pass is, 
 
 $$\text{time to first token} \approx \text{fixed cost} + \text{cost per token} * (\dS - \text{hit length})$$
 
-The next script checks this on `{{< var model >}}`. It takes one prompt of {{< var c10.spark.hit.prompt >}} tokens and answers it six times, each time with a different share of the prompt already in the tree. The prompt is made of random token ids. That would be a poor choice for judging what a model says, but time and memory depend on the shapes of the tensors and not on their meaning, and random ids guarantee that nothing matches by accident.
+The next script checks this on `{{< var model >}}`. It takes one prompt of {{< var c10.spark.hit.prompt >}} tokens and answers it nine times, each time with another eighth of the prompt already in the tree. The prompt is made of random token ids. That would be a poor choice for judging what a model says, but time and memory depend on the shapes of the tensors and not on their meaning, and random ids guarantee that nothing matches by accident.
 
 {{< include _generated/out_c10_hit_length.html >}}
 
@@ -115,7 +115,7 @@ Time to first token of one prompt, by how much of it was found in the tree. Meas
 
 Start at the right-hand end. With the whole prompt cached, the first token arrives after {{< var c10.spark.hit.full >}} ms where it took {{< var c10.spark.hit.none >}} ms with nothing cached: {{< var c10.spark.hit.gain >}} times sooner. That {{< var c10.spark.hit.full >}} ms is one pass over a single token, plus {{< var c10.spark.hit.find_ms >}} ms to walk {{< var c10.spark.hit.prompt >}} tokens of the tree and copy their rows into one cache. The first token chosen is the same every time, as it must be.
 
-The left-hand end does not behave as the formula says. With an eighth of the prompt cached, 512 fewer tokens go through the model, and the first token arrives after {{< var c10.spark.hit.c512.ms >}} ms, which is later than with nothing cached at all. A quarter cached brings it to {{< var c10.spark.hit.c1024.ms >}} ms, about where it started. Only from a half onwards does the time fall in step with the tokens computed.
+The left-hand end does not behave as the formula says. With an eighth of the prompt cached, 512 fewer tokens go through the model, and the first token arrives after {{< var c10.spark.hit.c512.ms >}} ms, which is later than with nothing cached at all. A quarter cached brings it to {{< var c10.spark.hit.c1024.ms >}} ms, about where it started. Only beyond that does the time fall steadily as fewer tokens are computed.
 
 The skipped tokens really were skipped. The reason lies in how attention is run. When a whole prompt goes through the model, attention is square: [S]{.dS} rows of queries against [S]{.dS} rows of keys, with the causal pattern of @sec-kv. That shape is so common that the library used here has a fast kernel for it, the kind @sec-attention-kernels describes. The kernel is told only that the pattern is causal and never builds a mask. A pass over the rest of a prompt, behind cached rows, has another shape: fewer queries than keys. For that shape the library writes the mask out in full and hands it to a general kernel that accepts one.
 
@@ -128,8 +128,11 @@ There are two lessons in this. The first is that a hit is not automatically a sa
 | 0 | {{< var c10.spark.hit.c0.computed >}} | {{< var c10.spark.hit.c0.ms >}} ms | {{< var c10.a100.hit.c0.ms >}} ms |
 | 512 | {{< var c10.spark.hit.c512.computed >}} | {{< var c10.spark.hit.c512.ms >}} ms | {{< var c10.a100.hit.c512.ms >}} ms |
 | 1,024 | {{< var c10.spark.hit.c1024.computed >}} | {{< var c10.spark.hit.c1024.ms >}} ms | {{< var c10.a100.hit.c1024.ms >}} ms |
+| 1,536 | {{< var c10.spark.hit.c1536.computed >}} | {{< var c10.spark.hit.c1536.ms >}} ms | {{< var c10.a100.hit.c1536.ms >}} ms |
 | 2,048 | {{< var c10.spark.hit.c2048.computed >}} | {{< var c10.spark.hit.c2048.ms >}} ms | {{< var c10.a100.hit.c2048.ms >}} ms |
+| 2,560 | {{< var c10.spark.hit.c2560.computed >}} | {{< var c10.spark.hit.c2560.ms >}} ms | {{< var c10.a100.hit.c2560.ms >}} ms |
 | 3,072 | {{< var c10.spark.hit.c3072.computed >}} | {{< var c10.spark.hit.c3072.ms >}} ms | {{< var c10.a100.hit.c3072.ms >}} ms |
+| 3,584 | {{< var c10.spark.hit.c3584.computed >}} | {{< var c10.spark.hit.c3584.ms >}} ms | {{< var c10.a100.hit.c3584.ms >}} ms |
 | 4,096 | {{< var c10.spark.hit.c4096.computed >}} | {{< var c10.spark.hit.c4096.ms >}} ms | {{< var c10.a100.hit.c4096.ms >}} ms |
 
 The line about memory is the price. Every cached token row costs {{< var c10.spark.hit.kb >}} KB, the figure @sec-kv derived for this model, so keeping this one prompt for reuse holds {{< var c10.spark.hit.prompt_mb >}} MB. That memory buys nothing unless another request with the same beginning arrives before the rows are evicted. Whether it does is not a property of the cache. It is a property of the traffic and, as @sec-c10-order shows, of the order in which the server chooses to work.
@@ -142,7 +145,7 @@ The obvious policy is the first come, first served of @sec-scheduling: take the 
 
 {{< include _generated/code_c10_pick.html >}}
 
-The call `tree.walk` is the read-only lookup from earlier. It costs a walk for each waiting request and changes nothing in the tree. The script serves the six requests both ways.
+The call `tree.walk` is the read-only lookup from earlier. It costs a walk for each waiting request and changes nothing in the tree. `waiting` is kept in order of arrival and `index` returns the first of several equal entries, which is how a tie goes to whoever has waited longest. The script serves the six requests both ways.
 
 {{< include _generated/out_c10_order_tiny.html >}}
 
@@ -201,7 +204,7 @@ The time to first token follows the hit rate.
 The few-shot workload. Each block of examples is 1,200 tokens, so the smallest budget cannot hold even one.
 :::
 
-The few-shot workload tells the same story with one instructive exception. At the largest budget all four blocks of examples fit, and both orders find {{< var c10.spark.few_shot.b8000.prefix.hit >}}%. In between, arrival order finds {{< var c10.spark.few_shot.b2000.fcfs.hit >}}% and then {{< var c10.spark.few_shot.b4000.fcfs.hit >}}% while longest prefix first is already at its ceiling: questions arrive in a random mix, so in arrival order a request hits only when a recent neighbour happened to use the same examples. The exception is the smallest budget, where both orders find {{< var c10.spark.few_shot.b1000.prefix.hit >}}%. A block of examples is 1,200 rows and the cache may keep 1,000. No order of service can make use of a cache that is smaller than one prefix. Scheduling multiplies the value of the memory a cache has. It does not replace the memory.
+The few-shot workload tells the same story with one instructive exception. At the largest budget all four blocks of examples fit, and both orders find {{< var c10.spark.few_shot.b8000.prefix.hit >}}%. In between, arrival order finds {{< var c10.spark.few_shot.b2000.fcfs.hit >}}% and then {{< var c10.spark.few_shot.b4000.fcfs.hit >}}% while longest prefix first is already at its ceiling: questions arrive in a random mix, so in arrival order a request hits only when a recent neighbour happened to use the same examples. The exception is the smallest budget, where both orders find {{< var c10.spark.few_shot.b1000.prefix.hit >}}%. A block of examples is 1,200 rows and the cache may keep 1,000. This tree forgets whole nodes, so a block that does not fit is dropped entirely, and no order of service can rescue a cache that cannot hold one prefix. Scheduling multiplies the value of the memory a cache has. It does not replace the memory.
 
 On the {{< var a100.name >}} the hit rates are the same to the token, since they depend only on token ids. The times are another matter. At {{< var c10.budget.b2000.rows >}} rows the few-shot workload gets its first token after {{< var c10.a100.few_shot.b2000.fcfs.ttft >}} ms in arrival order and after {{< var c10.a100.few_shot.b2000.prefix.ttft >}} ms with longest prefix first, although one order finds {{< var c10.a100.few_shot.b2000.fcfs.hit >}}% of its prompt tokens in the cache and the other {{< var c10.a100.few_shot.b2000.prefix.hit >}}%. This is the effect met in @sec-kv. These prompts are about 1,300 tokens long, and a GPU of that size reads 1,300 tokens of a small model in little more time than it reads one, because the pass is dominated by fixed costs. The hit still removes most of the arithmetic, and that is capacity handed back to a GPU that is serving many requests at once. A single request on an idle large GPU simply does not feel it. With longer prompts it does: in the table of hit lengths above, the same server went from {{< var c10.a100.hit.none >}} ms to {{< var c10.a100.hit.full >}} ms on a prompt of {{< var c10.a100.hit.prompt >}} tokens.
 
@@ -209,7 +212,11 @@ On the {{< var a100.name >}} the hit rates are the same to the token, since they
 
 Longest prefix first is not free, and the last column of the output shows the bill. In the chat replay under arrival order, nobody is passed over for more than {{< var c10.spark.chat.b1000.fcfs.wait >}} requests. Under longest prefix first somebody waits for {{< var c10.spark.chat.b1000.prefix.wait >}}: the user of the last conversation watches every other conversation run from beginning to end before their first question is touched. A rule that always prefers the best match can starve whoever does not match, as shortest first did in @sec-scheduling.
 
-The usual remedy is a limit on patience. The third order in the script, `longest prefix, patient`, picks the longest cached prefix unless the request at the head of the queue has already been passed over for {{< var c10.patience >}} requests, in which case that request goes next whatever it costs. At the smallest budget it finds {{< var c10.spark.chat.b1000.patient.hit >}}% of prompt tokens, and its longest wait is {{< var c10.spark.chat.b1000.patient.wait >}} requests. That sits between the two pure orders on both counts, which is what a compromise should do. Where to set the limit is a product decision: it trades the latency of the average user against the latency of the unluckiest one.
+The usual remedy is a limit on patience. The third order in the script, `longest prefix, patient`, picks the longest cached prefix unless the request at the head of the queue has already been passed over for {{< var c10.patience >}} requests, in which case that request goes next whatever it costs. In the replay script that is one more test in front of the same choice. `step` counts the requests served so far, and the last field of a waiting request is the count at which it joined the queue.
+
+{{< include _generated/code_c10_pick_patient.html >}}
+
+At the smallest budget it finds {{< var c10.spark.chat.b1000.patient.hit >}}% of prompt tokens, and its longest wait is {{< var c10.spark.chat.b1000.patient.wait >}} requests. That sits between the two pure orders on both counts, which is what a compromise should do. Where to set the limit is a product decision: it trades the latency of the average user against the latency of the unluckiest one.
 
 ## Retrieval prompts: where the prefix ends early
 

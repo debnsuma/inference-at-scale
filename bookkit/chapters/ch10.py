@@ -212,8 +212,8 @@ def hit_chart(r: dict) -> Fig:
                           "ms to the first token",
                           f"tokens already cached, of a prompt of {r['prompt_tokens']:,}",
                           end_labels=False)
-    f.text(566, 56, f"nothing cached: {rows[0]['ttft_ms']:.0f} ms", "f-tick strong", "end")
-    f.text(566, 76, f"everything cached: {rows[-1]['ttft_ms']:.0f} ms", "f-tick strong", "end")
+    f.text(566, 66, f"nothing cached: {rows[0]['ttft_ms']:.0f} ms", "f-tick strong", "end")
+    f.text(566, 86, f"everything cached: {rows[-1]['ttft_ms']:.0f} ms", "f-tick strong", "end")
     return f
 
 
@@ -278,9 +278,12 @@ def splice_chart(gap: list[float]) -> Fig:
         f.rect(bx, y0 - h, slot * 0.64, h, "f-bar")
         if i % 4 == 0 or i == len(values) - 1:
             f.text(bx + slot * 0.32, y0 + 18, i, "f-tick", "middle")
-        if i in (0, 1, peak, len(values) - 1):
-            f.text(bx + slot * 0.32, y0 - h - 7, f"{v:.0f}" if v >= 10 else f"{v:.1f}",
-                   "f-tick strong", "middle")
+        if i == 0:  # a bare 0: anything wider would run into the next bar
+            f.text(bx + slot * 0.32, y0 - h - 7, f"{v:.0f}", "f-tick strong", "middle")
+        elif i == 1:  # ends at the bar's right edge, clear of the taller bar beside it
+            f.text(bx + slot * 0.64, y0 - h - 7, f"{v:.1f}", "f-tick strong", "end")
+        elif i in (peak, len(values) - 1):
+            f.text(bx + slot * 0.32, y0 - h - 7, f"{v:.0f}", "f-tick strong", "middle")
     return f
 
 
@@ -361,10 +364,15 @@ def animations(result) -> dict:
 
 PANELS = {
     "c10_serve": ("c10_serve_flow", "code/10-prefix-reuse/serve.py",
-                  ("# The longest cached prefix", "tree.evict()  # a pinned"),
-                  {1: ["tree.match", "reuse = min", "# The last token"], 2: ["tree.pin"],
-                   3: ["tree.gather"], 4: ["rest = torch", "model(rest", "first = out"],
-                   5: ["tree.evict(room"], 6: ["tree.insert", "full = [", "new = ("]}, "even"),
+                  ("# The longest cached prefix", "tree.evict()"),
+                  {1: ["# The longest cached", "tree.match", "# The last token",
+                       "# is the first token", "reuse = min"],
+                   2: ["# may evict", "tree.pin"],
+                   3: ["past = None", "if reuse:", "tree.gather", "DynamicCache(joined)"],
+                   4: ["# Prefill only", "out = run(model, prompt", "first = out"],
+                   5: ["# Least recently", "tree.evict(room"],
+                   6: ["full = [", "for layer in out.cache", "new = (", "kept = rows",
+                       "tree.insert", "tree.unpin"]}, "stack"),
 }
 
 LISTINGS = {
@@ -374,7 +382,8 @@ LISTINGS = {
     "c10_split": ("code/10-prefix-reuse/radix_cache.py", "RadixCache.split"),
     "c10_gather": ("code/10-prefix-reuse/radix_cache.py", "RadixCache.gather"),
     "c10_evict": ("code/10-prefix-reuse/radix_cache.py", "RadixCache.evict"),
-    "c10_pick": ("code/10-prefix-reuse/04_replay.py", "pick"),
+    "c10_pick": ("code/10-prefix-reuse/03_order_tiny.py", "pick"),
+    "c10_pick_patient": ("code/10-prefix-reuse/04_replay.py", "pick"),
     "c10_replay": ("code/10-prefix-reuse/04_replay.py", "replay"),
     "c10_splice": ("code/10-prefix-reuse/05_retrieval.py", ("cut = len(system)", "changed = (")),
 }

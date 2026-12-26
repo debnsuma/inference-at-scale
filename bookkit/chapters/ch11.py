@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from bookkit import charts
 from bookkit.figures import flow
 from bookkit.svg import ROW, Fig
@@ -224,6 +226,30 @@ def pool_bars(r: dict) -> Fig:
                   ("f-bar", "short prompts, long answers: 95th percentile time to first token")])
 
 
+def _bars(label, xlabels, values, ylabel, xlabel, fmt="{:.0f}") -> Fig:
+    """A bar chart like charts.bar_chart, with the top of the scale chosen so that no value
+    label lands on a gridline."""
+    _, (_, _, base, ceiling) = charts._frame("", "", "", 1)
+    span = base - ceiling  # height of the plot area that charts._frame draws
+    step = 10 ** math.floor(math.log10(max(values)))
+    tops = [m * step for m in (1, 1.2, 1.6, 2, 2.4, 3, 4, 5, 6, 8, 10, 12) if m * step >= max(values)]
+
+    def clear(top):  # a label occupies 5 to 17 px above its bar
+        return not any(span * v / top + 5 < span * i / 4 < span * v / top + 17
+                       for v in values for i in range(1, 5))
+
+    top = next((t for t in tops if clear(t)), tops[0])
+    f, (x0, x1, y0, y1) = charts._frame(label, ylabel, xlabel, top)
+    slot = (x1 - x0) / len(values)
+    for i, (lab, v) in enumerate(zip(xlabels, values, strict=True)):
+        bh = (y0 - y1) * v / top
+        bx = x0 + i * slot + slot * 0.22
+        f.rect(bx, y0 - bh, slot * 0.56, bh, "f-bar")
+        f.text(bx + slot * 0.28, y0 - bh - 7, fmt.format(v), "f-tick strong", "middle")
+        f.text(bx + slot * 0.28, y0 + 18, lab, "f-tick", "middle")
+    return f
+
+
 def links_for(host_rate: float, nvlink_rate: float) -> list:
     """(name, GB per second, bar class). Network speeds are the nominal rate of the link."""
     return [("GPU to GPU (NVLink)", nvlink_rate, "f-bar"),
@@ -252,17 +278,16 @@ def figures(result) -> dict:
             ("Decode on GPU 1", "one token per pass, with the cache")]),
         "c11_transfer": transfer(tr["rows"]),
         "c11_links": link_speeds(row, links),
-        "c11_bits": charts.bar_chart(
+        "c11_bits": _bars(
             "Time to send a cache at 16, 8 and 4 bits per value over a fast link",
             [f"{r['bits']} bits" for r in bits],
             [r["shrink_ms"] + r["copy_ms"] + r["restore_ms"] for r in bits],
             "ms to shrink, copy and restore", "bits per value on the link", fmt="{:.1f}"),
-        "c11_serve": flow("What each kind of GPU does", [
+        "c11_serve": flow("One request on a prefill GPU", [
             ("Prefill pass", "one whole prompt, alone on its GPU"),
             ("First token", "from the last row, to the user"),
             ("Choose a decode GPU", "the one with the fewest conversations"),
-            ("Move the cache", "K and V of every layer"),
-            ("Decode passes", "one token for every conversation")]),
+            ("Move the cache", "K and V of every layer")]),
         "c11_ways": ways_bars(ways),
         "c11_ratio": pool_bars(pool),
     }
@@ -273,24 +298,28 @@ def animations(result) -> dict:
 
 
 PANELS = {
-    "c11_three_steps": ("c11_three_steps", "code/11-prefill-decode-split/02_handoff.py", "apart",
-                        {1: ["gpu0(ids", "first = out.logits"],
+    "c11_three_steps": ("c11_three_steps", "code/11-prefill-decode-split/02_handoff.py",
+                        ("t0 = now()", "t3 = now()"),
+                        {1: ["gpu0(ids", "first = pick(out)"],
                          2: ["move_cache(out.cache"],
-                         3: ["decode(gpu1"]}, "code-wide"),
+                         3: ['first.to("cuda:1")', "decode(gpu1"]}, "code-wide"),
     "c11_serve": ("c11_serve", "code/11-prefill-decode-split/split.py",
-                  ("if p_start <= d_start[d]", "unfinished -= 1"),
-                  {1: ["r, src = pending.pop(0)", "timed_pass(src", "r.fed = ", "done = p_start"],
-                   2: ["r.give(picked[0]"],
-                   3: ["# Routing", "to = min(", "r.slot = free[to]"],
-                   4: ["timed_move(", "src.release(0)", "r.last = r.last.to", "landing[to].append",
-                       "p_clock[p] = "],
-                   5: ["start = d_start[d]", "for item in", "landing[d].remove", "active[d].append",
-                       "timed_pass(decoders[d]", "d_clock[d] = ", "r.give(token"]}, "code-wide"),
+                  ("if p_start <= d_start[d]", "p_clock[p] = landed"),
+                  {1: ["# A prefill pass", "# with the GPU", "pending.pop(0)", "work = [(0",
+                       "timed_pass(src", "r.fed = ", "done = p_start"],
+                   2: ["# The first token", "r.give(picked[0]"],
+                   3: ["# Routing", "# the fewest", "to = min(", "dst = decoders",
+                       "r.slot = free[to]"],
+                   4: ["# The handoff", "# until the copy", "timed_move(", "move_ms, moved",
+                       "src.release(0)", "r.last = r.last.to", "landed = done",
+                       "landing[to].append", "p_clock[p] = "]}, "code-wide"),
 }
 
 LISTINGS = {
     "c11_move_cache": ("code/11-prefill-decode-split/02_handoff.py", "move_cache"),
     "c11_move_slots": ("code/11-prefill-decode-split/split.py", "move_cache"),
+    "c11_decode_pass": ("code/11-prefill-decode-split/split.py",
+                        ("# A decode pass", "unfinished -= 1")),
     "c11_shrink": ("code/11-prefill-decode-split/shrink.py", "shrink"),
     "c11_restore": ("code/11-prefill-decode-split/shrink.py", "restore"),
 }
@@ -332,7 +361,7 @@ def variables(result) -> dict:
                 "prefill_ms1": ms(pf[0]["ms"]), "prefill_ms": ms(pf[-1]["ms"]),
                 "cache_gb": f"{dc[-1]['cache_gb']:.1f}",
                 # bytes of cache that prefill produces each second
-                "cache_gb_per_s": f"{pf[-1]['tokens_per_s'] * per_token / GB:.1f}"}
+                "cache_gb_per_s": f"{pf[0]['tokens_per_s'] * per_token / GB:.1f}"}
 
     def row(r):
         rate = r["bytes"] / GB / r["direct_ms"] * 1000

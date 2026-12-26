@@ -147,7 +147,7 @@ def ladders(r: dict) -> Fig:
     f.rect(x0 - 3, 50, zx - x0 + 6, 120, "f-chip ghost")
     f.wire([(x0 - 3, 170), (x0 - 3, 222)], arrow=False)
     f.wire([(zx + 3, 170), (x1, 222)], arrow=False)
-    f.tag(x0 + 60, 186, "the first sixteenth, enlarged")
+    f.tag(x0 + 24, 200, "the first sixteenth, enlarged")  # below the slanting line
     lane(262, int4, "4-bit integer", 0, 1 / 16)
     lane(308, int8, "8-bit integer", 0, 1 / 16)
     lane(354, fp8, "8-bit float", 0, 1 / 16)
@@ -211,6 +211,13 @@ def training_chart(qat: dict) -> Fig:
     return f
 
 
+def clear_labels(f: Fig) -> Fig:
+    """Give the value labels of a chart a white edge, so that a grid line behind one does not cut it."""
+    edge = ' style="paint-order:stroke;stroke:var(--white);stroke-width:4px;stroke-linejoin:round"'
+    f.o = [s.replace('class="f-tick strong"', 'class="f-tick strong"' + edge) for s in f.o]
+    return f
+
+
 # ------------------------------------------------------------------ what the build collects
 
 def figures(result) -> dict:
@@ -231,28 +238,28 @@ def figures(result) -> dict:
             ("Read: multiply back", "integer * step")]),
         "c14_ladders": ladders(fmt),
         "c14_one_sided": one_sided(act),
-        "c14_changed": charts.bar_chart(
+        "c14_changed": clear_labels(charts.bar_chart(
             "Next-token choices that changed, by way of rounding the weights",
             ["none"] + [WAYS[r["label"]][0] for r in shown],
             [100 * whole["changed_32"]] + [100 * r["changed"] for r in shown],
-            "% of choices changed", "bits and who shares a step (a: asymmetric)", fmt="{:.1f}"),
-        "c14_perplexity": charts.bar_chart(
+            "% of choices changed", "bits and who shares a step (a: asymmetric)", fmt="{:.1f}")),
+        "c14_perplexity": clear_labels(charts.bar_chart(
             "Perplexity by way of rounding the weights",
             ["16"] + [WAYS[r["label"]][0] for r in shown],
             [whole["base_perplexity"]] + [r["perplexity"] for r in shown],
             "perplexity (lower is better)", "bits and who shares a step (a: asymmetric)",
-            fmt="{:.2f}"),
-        "c14_calibrate": charts.bar_chart(
+            fmt="{:.2f}")),
+        "c14_calibrate": clear_labels(charts.bar_chart(
             "Choices changed at 4 and 3 bits, by how the clip was chosen",
             [f"{r['bits']}: {s}" for r, s in zip(cal["rows"], ["full", "no data", "calib."] * 2,
                                                strict=True)],
             [100 * r["changed"] for r in cal["rows"]],
-            "% of choices changed", "bits: how the range was chosen", fmt="{:.1f}"),
-        "c14_speed": charts.bar_chart(
+            "% of choices changed", "bits: how the range was chosen", fmt="{:.1f}")),
+        "c14_speed": clear_labels(charts.bar_chart(
             "Decode speed by the format the weights are held in",
             [r["label"].replace(" float", "").replace(" integer", " int") for r in ms["rows"]],
             [1000 / r["decode_ms"] for r in ms["rows"]],
-            "tokens per second", "format of the weights", fmt="{:.0f}"),
+            "tokens per second", "format of the weights", fmt="{:.0f}")),
         "c14_training": training_chart(qat),
     }
 
@@ -266,7 +273,7 @@ def animations(result) -> dict:
 PANELS = {
     "c14_quantise": ("c14_flow", "code/14-smaller-weights/quant.py",
                      ("w = w.float()", "return (q - zero) * step"),
-                     {1: ["peak = ", "low = ", "high = "], 2: ["step = ("],
+                     {1: ["peak = ", "low = ", "high = "], 2: ["step = "],
                       3: ["q = ", "zero = torch.round"], 4: ["return (q - zero) * step"]},
                      "code-wide"),
 }

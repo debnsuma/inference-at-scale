@@ -379,6 +379,7 @@ def _machine(result, machine: str) -> dict:
         "replay_vs_lib_x": times(lib["step_ms"] / graph["replay_ms"]),
         "replay_tps": f"{1000 / graph['replay_ms']:.0f}", "lib_tps": f"{1000 / lib['step_ms']:.0f}",
         "saved_ms": ms(graph["eager_ms"] - graph["replay_ms"]),
+        "graph_same_scores": graph["same_scores"],
         "graph_moved": f"{shapes['graph_moved']:g}", "graph_off": f"{shapes['graph_off']:.1f}",
         "fusion": {k: {"kernels": fus[k]["kernels"], "us": f"{fus[k]['us']:.0f}",
                        "us_each": f"{fus[k]['us'] / fus[k]['kernels']:.0f}"}
@@ -469,6 +470,11 @@ def _check_prose(result) -> None:
             all(m["03_compile"]["cached_first_call_s"] < 0.3 * m["03_compile"]["default"]["first_calls_s"][0]
                 for m in (sp, a1)),
         "a recording gives the same tokens": all(m["04_cuda_graph"]["same_tokens"] for m in (sp, a1)),
+        "a recording gives the same scores, bit for bit, on every step":
+            all(m["04_cuda_graph"]["same_scores"] == m["04_cuda_graph"]["steps"] for m in (sp, a1)),
+        "the first compilation takes seconds in both scripts that time it":
+            all(m["06_shape_change"]["rows"][0]["first_s"] > 3
+                and m["03_compile"]["default"]["first_calls_s"][0] > 3 for m in (sp, a1)),
         "recording costs about one token":
             all(m["04_cuda_graph"]["capture_ms"] < 2 * m["04_cuda_graph"]["eager_ms"] for m in (sp, a1)),
         "replay is a small gain on the Spark and a large one on the A100 server":
