@@ -1,0 +1,268 @@
+# Less overhead per step {#sec-overhead}
+
+::: lede
+A decode step for one user is made of well over a thousand small requests to the GPU, and on some machines the requests cost more than the work. This chapter removes the requests. It fuses neighbouring operations into one, compiles the step so that Python steps aside, and finally records the whole step once and replays the recording with a single call.
+:::
+
+## A step that is mostly asking
+
+The chapter on measuring inference took one decode step apart and found something uncomfortable. The step is not one piece of work. It is a long list of small pieces, each a separate program that runs on the GPU, and each such program is called a **kernel**: one for a matrix product, one for an addition, one for a square root. A decode step of `{{< var model >}}` launches {{< var c17.spark.lib_kernels >}} of them. Every launch has a fixed price that has nothing to do with the size of the data. Python has to run the line. PyTorch has to check the types and shapes, choose the right kernel, and find memory for the result. The driver has to hand the kernel to the GPU, and the GPU has to start it. Measured below, that comes to about {{< var c17.spark.fusion.norm_eager.us_each >}} microseconds on the {{< var spark.name >}} and {{< var c17.a100.fusion.norm_eager.us_each >}} on the {{< var a100.name >}}, for every kernel, whether it multiplies two numbers or two million.
+
+The same chapter built a twin of the model with almost nothing in it, the same layers and operations with the matrices shrunk to almost no weights, and timed its decode step. On the {{< var a100.name >}} the twin took nearly as long as the real model. The step there is almost entirely the cost of *asking* for the kernels, and the GPU spends most of the step waiting for the next request. The {{< var spark.name >}} has a processor that hands over kernels about {{< var c17.launch_ratio >}} times as fast, and there the asking was a smaller part of the step. The rest was the traffic of the weights through memory.
+
+Imagine a workshop with one very fast machine and a clerk who walks each instruction over to it on a slip of paper. "Cut here." The clerk walks back. "Now drill." If each job takes the machine a blink, the output of the workshop is set by the clerk's walking speed, and buying a faster machine changes nothing. There are three ways to help, and they are the three techniques of this chapter:
+
+- **Write more on each slip.** Combine several small instructions into one, so there are fewer walks. This is **fusion**.
+- **Replace the clerk with someone who has the list by heart.** Work out the whole sequence once, ahead of time, so that nobody has to read and interpret it line by line. This is **compilation**.
+- **Hand over the whole list at once.** Record every instruction of a step the first time, then give the machine the recording and say "again". This is a **captured graph**.
+
+Batching attacks the same cost from the other side: it leaves the launches alone and makes each one carry more tokens. The techniques here reduce the launches themselves, so they help even a single user.
+
+Everything in this chapter uses only what PyTorch itself provides, and every claim is measured on both machines. Several things did not work the first time, and they are reported where they happened.
+
+## Fusion: the same arithmetic in fewer kernels
+
+Start with the smallest possible example. Every layer of the model normalises its input twice, and the queries and keys once more each. A normalisation here divides a row of numbers by the square root of the mean of their squares, and then multiplies by a learned weight. In the code of this chapter it is three lines:
+
+{{< include _generated/code_c17_rms_norm.html >}}
+
+Count the operations as PyTorch meets them, one at a time. Convert the row to 32-bit numbers. Square them. Take the mean. Add a tiny constant so that nothing is divided by zero. Take the reciprocal square root. Multiply the row by it. Convert back to 16 bits. Multiply by the weight. That is eight operations on one row of [D]{.dD} numbers, and PyTorch, which runs a program line by line as an ordinary Python library, launches a kernel for each. Running operations the moment the line is reached is called **eager** execution. It makes PyTorch pleasant to debug, and it means no part of the system ever sees that these eight kernels belong together.
+
+::: {#fig-c17-fuse}
+{{< include _generated/fig_c17_fuse.html >}}
+
+A normalisation on a time axis. Line by line, the fixed cost of a launch is paid for every operation. Fused, it is paid once. The widths are schematic: the next output gives the measured times.
+:::
+
+A kernel that did all eight steps in one pass over the row would compute exactly the same numbers. It would read each number once, do the eight things to it, and write the result, with one launch in place of eight. Joining operations into one kernel like this is called **fusion**. PyTorch offers it in two forms.
+
+The first is a compiler. `torch.compile` takes a Python function, works out which tensor operations it performs, and writes new kernels in which neighbouring element-by-element operations are joined. The second form is fusion that someone has done by hand in advance: a library function that does a common sequence of operations in one call. The most important one for a language model is `scaled_dot_product_attention`, which takes queries, keys and values and returns the blended values. Written out by hand, attention for one new token is four lines, and they are the equations of @sec-kv:
+
+{{< include _generated/code_c17_attention_by_hand.html >}}
+
+The next script runs both pieces both ways, on tensors of the sizes found in `{{< var model >}}`, counts the kernels each version launches with PyTorch's profiler, and times each.
+
+{{< include _generated/out_c17_fusion.html >}}
+
+Line by line, the normalisation launches {{< var c17.spark.fusion.norm_eager.kernels >}} kernels and takes {{< var c17.spark.fusion.norm_eager.us >}} microseconds on the {{< var spark.name >}}, about {{< var c17.spark.fusion.norm_eager.us_each >}} microseconds for each launch. The arithmetic on a row of 2,048 numbers is nothing to a GPU, so this is almost purely the price of asking. Compiled, it is {{< var c17.spark.fusion.norm_compiled.kernels >}} kernel and {{< var c17.spark.fusion.norm_compiled.us >}} microseconds. The same script on the {{< var a100.name >}} reports {{< var c17.a100.fusion.norm_eager.us >}} microseconds line by line and {{< var c17.a100.fusion.norm_compiled.us >}} compiled. A launch costs about {{< var c17.a100.fusion.norm_eager.us_each >}} microseconds there, because the processor of that server is slower at exactly this job.
+
+Attention tells a more modest story. The four lines written by hand launch {{< var c17.spark.fusion.attention_by_hand.kernels >}} kernels, and the single fused call launches {{< var c17.spark.fusion.attention_fused.kernels >}}. So "fused" does not mean "one kernel" here: for a single query this version of PyTorch still divides the work among several kernels inside the call. What the call saves is the returns to Python and to PyTorch's checks between them, and it takes {{< var c17.spark.fusion.attention_fused.us >}} microseconds against {{< var c17.spark.fusion.attention_by_hand.us >}} ({{< var c17.a100.fusion.attention_fused.us >}} against {{< var c17.a100.fusion.attention_by_hand.us >}} on the {{< var a100.name >}}). The fused call has a second benefit on long prompts, where it can choose a kernel that never builds the full table of scores. That is the subject of the chapter on attention kernels and is not measured here.
+
+These are savings of microseconds. But a decode step is made of these two pieces and a few others, repeated in every one of the model's {{< var mem.layers >}} layers.
+
+## A step whose shapes never change
+
+The larger prizes, compiling the whole step and recording it, come with a condition that the decode step of @sec-kv does not meet: **the shapes must stay the same from one step to the next**.
+
+Recall how the cache grows. Each step appends one row to the keys and one to the values of every layer, with `torch.cat`. That call does not extend a tensor in place. It allocates a new, longer tensor and copies the old rows into it. So on every step the cache is a different tensor, at a different address in memory, with a different shape, and so is everything computed from it: the scores have one more column, the mask is one wider.
+
+A compiler specialises its output for the shapes it saw, and a new shape sends it back to work. A recording is stricter still. It does not store "multiply the query by the keys". It stores "run this kernel on the memory at this address, with these sizes". If the keys have moved, the recording reads the wrong memory.
+
+The remedy is to decide the largest context in advance, call it $S_{max}$, and allocate the whole cache once.
+
+::: {#fig-c17-cache}
+{{< include _generated/fig_c17_cache.html >}}
+
+Left, the growing cache of @sec-kv: a new tensor on every step. Right, a cache of fixed slots. The marigold row is the one written on this step. In the right-hand picture the height is the number of slots, not the number of tokens so far.
+:::
+
+The cache now has $S_{max}$ slots in every layer. A step writes the new key and value into slot number `pos`, the position of the token, and leaves the rest alone. Attention then runs over all $S_{max}$ slots, with a mask that hides the ones not yet filled. The mask does the same job as the causal mask of @sec-kv, for the same reason: it stops the token from looking at something it must not see, which here is memory that holds nothing yet.
+
+The position itself needs care. If `pos` were an ordinary Python number, the step would be a slightly different program on every call ("write into slot 256", "write into slot 257"). So `pos` is a tensor that lives on the GPU, and the step uses it only in operations that the GPU performs: an indexed write, a comparison that builds the mask, a lookup of the rotation angle for that position. The program is then identical on every step, and only the *contents* of its inputs change.
+
+The library's step cannot simply be told to work this way, so the chapter writes its own, one function of about thirty lines that uses the weights of the real model. It is the decode step of @sec-kv with the details of this model family filled in: a normalisation on each query and key, and positions marked by rotating the query and key through an angle.
+
+::: {#fig-c17-step .column-page-right}
+{{< include _generated/panel_c17_step.html >}}
+
+One decode step on shapes that never change. The loop runs once for each of the model's layers.
+:::
+
+Two blocks deserve a word. Block 3 is the line that replaces `torch.cat`: `index_copy_` writes the new key and value into slot `pos` in place, and it is the reason the cache never moves. In block 4 the query heads that share a key head are passed to the fused attention as several queries against the same keys, so the keys are never copied.
+
+Is this really the same computation as the library's? The next script runs the two side by side for 32 tokens and compares the token each one picks. Then it times each and counts its kernels.
+
+{{< include _generated/out_c17_static.html >}}
+
+The two steps chose the same token on {{< var c17.spark.same_tokens >}} of {{< var c17.spark.steps >}} steps. Their scores are not identical: the largest difference was {{< var c17.spark.max_gap >}}, on scores whose size is in the tens. Numbers stored in 16 bits carry between two and three significant digits, and the two steps do the same arithmetic in a slightly different order, so they round differently. The second line shows the point of the exercise. After {{< var c17.spark.steps >}} tokens the library's keys have grown by {{< var c17.spark.steps >}} rows, and ours have the shape they started with.
+
+On speed, nothing has been gained yet, and nothing was meant to be. Our step launches {{< var c17.spark.static_kernels >}} kernels where the library's launches {{< var c17.spark.lib_kernels >}}. It was written to be read, not to be thrifty, and the two take about the same time.
+
+What matters for the rest of the chapter is the last number on each line. On the {{< var spark.name >}}, Python had handed over our whole step after {{< var c17.spark.static_queued_ms >}} ms of its {{< var c17.spark.static_ms >}} ms. The GPU went on working through its queue long after Python was done. On the {{< var a100.name >}} the same line reads {{< var c17.a100.static_queued_ms >}} ms of {{< var c17.a100.static_ms >}} ms: Python and the GPU finish together, which means the GPU spent the step waiting to be told what to do next. Keep both in mind. They predict how much each machine has to gain.
+
+## Compiling the step
+
+With a step that is the same program every time, the compiler can be given the whole of it. One line does it:
+
+```python
+compiled = torch.compile(decode_step)
+```
+
+Nothing happens at that line. The work is done on the first call, and it is worth knowing what the work is, because every limit of the technique follows from it.
+
+1. **Tracing.** PyTorch follows the Python of `decode_step` once without computing anything, unrolls the loop over the layers, and writes down the tensor operations it meets as one long list, called a **graph**. The loop, the attribute lookups and the function calls are gone from it.
+2. **Guards.** The graph is valid only for inputs like the ones it was traced with, so PyTorch also writes down what it relied on: the shape of every input, the type of its values, the identity of the model. These conditions are called **guards**, and they are checked before every later call.
+3. **Fusion.** The compiler joins neighbouring element-by-element operations, as in @fig-c17-fuse, wherever one feeds the next.
+4. **Code generation.** It writes the new kernels, compiles them for this GPU, and keeps the result on disk.
+
+From then on a call checks the guards and runs the compiled graph. The script below times the first calls separately from the rest, and to see the full price it starts from an empty folder for the compiler's work.
+
+{{< include _generated/out_c17_compile.html >}}
+
+Before any of this ran, it failed, on both machines, and the failure deserves a paragraph because a reader is likely to meet it. The first time `torch.compile` produces a kernel for a GPU it builds a small helper in C, and for that it needs a C compiler and the header files of the Python it runs under. Both machines had the compiler and neither had the headers. The error that results is long and ends in a failed call to `gcc`. On Ubuntu the headers are in the package `python3-dev`. Without administrator rights on these machines, we unpacked that package into a home directory and pointed the C compiler at it through the `CPATH` variable. The scripts of this chapter that need the compiler test it first, and say so in one sentence if it does not work.
+
+Now read the output from the top. The first call took {{< var c17.spark.compiled_first_s >}} seconds: tracing {{< var mem.layers >}} layers, fusing, writing kernels and compiling them. In that time the plain step would have written about {{< var c17.spark.compile_tokens >}} tokens. The second and third calls are already ordinary steps. From then on a step takes {{< var c17.spark.compiled_ms >}} ms, which is {{< var c17.spark.compiled_x >}} times as fast as the plain step, and it launches {{< var c17.spark.compiled_kernels >}} kernels in place of {{< var c17.spark.static_kernels >}}. Fed the same tokens as the plain step, it picked the same next token on {{< var c17.spark.compiled_same >}} of {{< var c17.spark.steps >}} steps. As before, the scores differ in their last digits, because a fused kernel rounds at different moments than eight separate ones.
+
+That is a small gain for {{< var c17.spark.compiled_first_s >}} seconds of preparation. The same script on the other machine does much better.
+
+{{< include _generated/out_c17_compile_a100.html >}}
+
+On the {{< var a100.name >}} the compiler needs {{< var c17.a100.compiled_first_s >}} seconds, longer because its processor is slower, and the compiled step is {{< var c17.a100.compiled_x >}} times as fast as the plain one: {{< var c17.a100.compiled_ms >}} ms. This is the prediction of the two clock readings coming true. On both machines the compiler removed {{< var c17.spark.compiled_removed >}}% of the launches. On the {{< var a100.name >}} the GPU was waiting for every launch, so removing launches removes waiting. On the {{< var spark.name >}} the GPU was never waiting. It was behind, working through kernels that Python had queued long before, and it has just as many bytes of weights to read after compilation as before.
+
+The second block of each output is a disappointment that is worth understanding. The mode `"reduce-overhead"` is meant to add, on top of compilation, a recording of the kernels, which is the last technique of this chapter. Yet the step launches the same {{< var c17.spark.ro_kernels >}} kernels from Python as before and takes the same time. PyTorch says why in a warning on the terminal: `skipping cudagraphs due to mutated inputs`. Its automatic recording refuses any function that writes into the tensors it is given, because it cannot know who else may be reading them. Our step writes the new key and value into the cache it is given, in every layer. So the mode fell back to plain compilation, after {{< var c17.spark.ro_first_s >}} more seconds of compiling, with only that one line to show for it. It is a fair example of the main difficulty with compilers: they decline quietly. The recording can still be had by making it by hand, where the responsibility for the cache is ours.
+
+The {{< var a100.name >}}'s output seems to say otherwise, with a faster step in its second block than in its first. It is the same compiled code launching the same {{< var c17.a100.ro_kernels >}} kernels. A step that is bound by the processor is at the mercy of whatever else the processor is doing, and that server is shared. The same compiled step, timed in four places by the scripts of this chapter within a few minutes, took between {{< var c17.a100.compiled_min >}} and {{< var c17.a100.compiled_max >}} ms. On that machine the comparisons to trust are those made inside one script, moments apart, and those are the ones this chapter draws its conclusions from.
+
+The last line is good news for anyone who restarts a server. The compiler keeps its work on disk. A fresh process that asks for the same model on the same shapes, with the same version of PyTorch on the same kind of GPU, gets it back in {{< var c17.spark.cached_s >}} seconds in place of {{< var c17.spark.compiled_first_s >}}.
+
+## Recording the step
+
+The compiler made the step shorter. It did not change how the step reaches the GPU: Python still launches the kernels one after another, each with its fixed price. The last technique removes that.
+
+A **CUDA graph** is a recording made by the GPU's own driver. Switch recording on and go through the step once. Nothing is computed. The driver writes down every kernel that Python asks for, together with its arguments: which memory it reads, which memory it writes, and with what sizes. Switch recording off. The recording can then be launched as a whole, with one call, as often as wanted. The driver replays the kernels in order, and Python is not involved until the last one has been handed over.
+
+Two rules follow from what a recording is, and they are the price of the technique.
+
+- **A recording holds addresses, not names.** It knows nothing of the Python variables `token` or `K`. It knows the memory those names pointed to when it was made. To give it a new input, copy the new value *into the tensor that was recorded*. Assigning a new tensor to the old name changes nothing that the recording can see.
+- **A recording holds no decisions.** Whatever Python decided during the recorded run (which branch of an `if` was taken, how many times a loop ran, what size a tensor had) is frozen. Anything that depends on the data must be done by a kernel, which is why the position is a tensor and the empty slots are handled by a mask and not by slicing.
+
+The step of this chapter was written to obey both. Recording and replaying it takes a dozen lines:
+
+{{< include _generated/code_c17_capture.html >}}
+
+The loop at the bottom is the whole decode loop now. It writes the position into its tensor, replays, and copies the chosen token into the tensor the recording reads from. Choosing the token (`argmax`) was recorded too, so the loop never brings a number back to Python except to print it.
+
+{{< include _generated/out_c17_graph.html >}}
+
+Recording took {{< var c17.spark.capture_ms >}} ms: one walk through the Python of the step, with the driver taking notes. Replayed, a step on the {{< var spark.name >}} takes {{< var c17.spark.replay_ms >}} ms against {{< var c17.spark.graph_eager_ms >}} ms, and Python is busy for {{< var c17.spark.replay_queued_ms >}} ms of it: the one call. The tokens are the same as the plain step's, this time with no caveat about rounding. A recording replays the very kernels of the plain step on the very same numbers, so its scores are identical to the last bit.
+
+{{< include _generated/out_c17_graph_a100.html >}}
+
+On the {{< var a100.name >}} a token goes from {{< var c17.a100.graph_eager_ms >}} ms to {{< var c17.a100.replay_ms >}} ms, {{< var c17.a100.replay_x >}} times as fast, with the same model, the same weights, the same GPU and the same kernels. Only the asking changed.
+
+::: {#fig-c17-race}
+{{< include _generated/anim_c17_race.html >}}
+
+The plain step and the replayed recording on one clock, drawn from the times measured on the {{< var a100.name >}}. The twelve marigold blocks in the upper lane stand for the {{< var c17.a100.static_kernels >}} launches of the real step.
+:::
+
+::: {#fig-c17-race-spark}
+{{< include _generated/fig_c17_race_spark.html >}}
+
+The same race on the {{< var spark.name >}}, at the moment the plain step finishes its first token.
+:::
+
+The two pictures explain the two results. On the {{< var a100.name >}} the GPU lane of the plain step is mostly empty. Each kernel is finished long before Python brings the next one, and the step lasts exactly as long as Python's lane. The recording closes the gaps. What remains, {{< var c17.a100.replay_ms >}} ms, is the time that GPU really needs for the kernels of one step.
+
+On the {{< var spark.name >}} the GPU lane of the plain step is solid from end to end. Python had finished launching early in the step and the GPU was the slow party throughout, busy streaming the weights through memory as the chapter on measuring found. Handing it the whole step at the start, in place of piece by piece over the first few milliseconds, lets it begin a little sooner and no more. The recording saves {{< var c17.spark.saved_ms >}} ms there.
+
+Overhead costs time only where something is waiting for it. The quickest way to know whether a machine has this problem is the pair of clock readings used earlier: if Python gets control back at about the moment the GPU finishes, the GPU is waiting for Python, and everything in this chapter will pay.
+
+## Both together, and the batch
+
+The compiler reduces the number of kernels. The recording reduces the price of each launch. Nothing stops us from doing both: compile the step, then record the *compiled* step, so that the recording holds the shorter list. And since the chapter on batching showed that a step can carry many sequences for little more than the price of one, the last question is how these gains hold up as the batch grows. The next script runs four versions of the step at four batch sizes.
+
+{{< include _generated/out_c17_batch.html >}}
+
+::: {#fig-c17-batch}
+{{< include _generated/fig_c17_batch.html >}}
+
+One decode step against the number of sequences in it, four ways, on the {{< var spark.name >}}.
+:::
+
+::: {#fig-c17-batch-a100}
+{{< include _generated/fig_c17_batch_a100.html >}}
+
+The same on the {{< var a100.name >}}.
+:::
+
+Start with one sequence, the first block of the output. On the {{< var spark.name >}} the four versions lie close together, from {{< var c17.spark.batch.b1.eager >}} ms for the plain step down to {{< var c17.spark.batch.b1.both >}} ms for the step that was compiled and then recorded. On the {{< var a100.name >}} the same four are {{< var c17.a100.batch.b1.eager >}}, {{< var c17.a100.batch.b1.compiled >}}, {{< var c17.a100.batch.b1.graph >}} and {{< var c17.a100.batch.b1.both >}} ms. Compiling and recording together make a token {{< var c17.a100.batch.b1.x >}} times as fast there: {{< var c17.a100.batch.b1.tps >}} tokens per second for a single user where the plain step gave {{< var c17.a100.batch.b1.eager_tps >}}.
+
+Now follow the lines to the right. What these techniques remove is a fixed cost of the step, so the saving in milliseconds should stay about the same while the step itself grows with the batch. The {{< var spark.name >}} shows just that: {{< var c17.spark.batch.b1.saved >}} ms saved with one sequence and {{< var c17.spark.batch.b64.saved >}} ms with 64.
+
+On the {{< var a100.name >}} the plain line is nearly flat, which is the reason batching looked almost free on that machine in the chapter on batching: the time of the plain step is its launches, and the number of launches does not depend on how many sequences ride along. The prepared versions do rise. With the waiting taken out they consist of real work, and real work grows with the batch. At 64 sequences the best version takes {{< var c17.a100.batch.b64.both >}} ms against {{< var c17.a100.batch.b64.eager >}} ms for the plain step, a factor of {{< var c17.a100.batch.b64.x >}} where one sequence gained a factor of {{< var c17.a100.batch.b1.x >}}. Batching and the techniques of this chapter do not compete. Batching spreads the fixed cost over more tokens, these techniques shrink it, and together that server writes {{< var c17.a100.batch.b64.tps >}} tokens per second.
+
+One detail of the {{< var spark.name >}}'s output looks wrong and is not: four sequences take less time than one. For a single row PyTorch's matrix product uses a different and slower routine on that machine, an effect the chapter on measuring also ran into.
+
+::: {#fig-c17-ladder}
+{{< include _generated/fig_c17_ladder.html >}}
+
+One decode step for one sequence with {{< var c17.spark.context >}} tokens in the cache, at every stage of this chapter, on both machines.
+:::
+
+## What it costs, and what breaks
+
+None of this was free, and the costs are of four kinds.
+
+**Time before the first token.** Every prepared version of the step has to be prepared.
+
+::: {#fig-c17-warm}
+{{< include _generated/fig_c17_warm.html >}}
+
+Preparation before the first fast step, on the {{< var spark.name >}}.
+:::
+
+Recording is nearly free: {{< var c17.spark.capture_ms >}} ms, about the time of a single token. Compiling is not. The first call cost {{< var c17.spark.compiled_first_s >}} seconds on the {{< var spark.name >}} and {{< var c17.a100.compiled_first_s >}} seconds on the {{< var a100.name >}}, and that is for one shape. Every batch size is another shape and another compilation. A server that prepares four batch sizes for three lengths of cache compiles twelve versions before it writes a token. The work kept on disk brings a later start down to {{< var c17.spark.cached_s >}} seconds a version. A recording cannot be kept on disk at all. It is made again in every process, which at these prices does not matter.
+
+**Shapes.** A compiled step and a recording are both made for particular shapes. They react very differently when the shape changes, and the difference matters. The last script hands the compiled step a cache with one more slot, then another, the way a growing cache would arrive, and times the first call after each change.
+
+{{< include _generated/out_c17_shapes.html >}}
+
+::: {#fig-c17-shapes}
+{{< include _generated/fig_c17_shapes.html >}}
+
+The first call of the compiled step after each change in the number of cache slots, on the {{< var spark.name >}}.
+:::
+
+The first call, on {{< var c17.spark.shapes.c1.slots >}} slots, pays for a compilation: {{< var c17.spark.shapes.c1.first_s >}} seconds. Then the cache arrives with {{< var c17.spark.shapes.c2.slots >}} slots. One of the guards fails, and the compiled step does the safe thing and goes back to the compiler, for another {{< var c17.spark.shapes.c2.first_s >}} seconds. But look at the calls after that. A cache of {{< var c17.spark.shapes.c3.slots >}} slots, and then of {{< var c17.spark.shapes.c4.slots >}}, costs nothing. Having seen that dimension change once, the compiler stopped assuming it, and its second version works for any number of slots. That version takes {{< var c17.spark.shapes.c2.ms >}} ms a step where the specialised one took {{< var c17.spark.shapes.c1.ms >}} ms. And on every call the step picked the right token.
+
+So a compiled step is safe when shapes change. The user waits, and the answer is still correct. It follows that the compiler alone did not need the fixed cache of this chapter: it would have coped with a cache that grows, at the price of one more compilation. The recording is what needs it, and the end of the output shows how differently a recording behaves. It was made on a cache of 512 slots. Then the script gave the names `token`, `K` and `V` new tensors, another token and a cache of 1,024 slots, and replayed. The recording's scores changed by {{< var c17.spark.graph_moved >}}. It did not see the new inputs, because it never looks at names. It computed the old step again on the old memory, which is {{< var c17.spark.graph_off >}} away from the right scores, and it raised no error and printed no warning. The script even keeps the old tensors alive on purpose. Had they been freed, their memory could have been handed to something else, and the replay would have read and overwritten that.
+
+A recording is therefore remade for every shape that will be served, and the code around it must be written so that no other shape can reach it. Serving engines keep a small set of recordings, for a few batch sizes and cache lengths, and round each step up to the nearest one, padding the unused places. That arrangement is described here and not measured.
+
+**In-place writes.** The compiler holds one more surprise, and it is an easy one to walk into. The cache of this chapter is a list with one tensor for each layer. Our first version was tidier: a single tensor holding all the layers. The plain step does not care which it is given. The compiled step does.
+
+{{< include _generated/out_c17_layout.html >}}
+
+With {{< var c17.spark.layout.batch >}} sequences, the compiled step takes {{< var c17.spark.layout.per_compiled >}} ms on the cache of one tensor per layer and {{< var c17.spark.layout.stacked_compiled >}} ms on the single tensor: {{< var c17.spark.layout.slow_x >}} times slower, and far slower than not compiling at all. On the {{< var a100.name >}} the two numbers are {{< var c17.a100.layout.per_compiled >}} ms and {{< var c17.a100.layout.stacked_compiled >}} ms. To reason about a program, the compiler first rewrites every in-place write as "make an updated copy", and afterwards turns the copies back into in-place writes where it can prove that is safe. For a write into a whole tensor that it was given, it can. For a write into one slice of a larger tensor it evidently does not, and the {{< var c17.spark.layout.cache_gb >}} GB of cache is copied again and again within a single step. We inferred that cause from timings like these, and did not confirm it by reading the compiler's output. The practical rule holds either way: after compiling, measure against the plain step, at the sizes that will be served. A compiler that can make a step several times faster can also make it several times slower, and it will not say which it has done.
+
+**Memory and generality.** A cache of fixed slots holds memory for $S_{max}$ tokens from the first token on, where the growing cache of @sec-kv held only what had been written. Attention reads all $S_{max}$ slots on every step, so the cost of a step follows the size of the allocation and not the length of the conversation. Both are reasons to offer a few sizes and not one large one. And the step here assumes that all sequences of a batch are at the same position, where a serving engine carries a position and a mask for each sequence. None of this is measured here.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="Why does the cache of fixed slots need a mask?"}
+Attention now runs over every slot, and the slots beyond the current position hold nothing meaningful. Without the mask the new token would blend in whatever those slots contain. The mask hides them, so the result is the same as attention over the filled rows only.
+:::
+
+::: {.callout-note collapse="true" title="A recorded step is given its new token with `token = next_token`. What happens?"}
+Nothing changes. The recording reads the memory of the tensor that was called `token` when it was made. The assignment makes the name point at a different tensor and leaves that memory as it was, so the recording computes the same step again. The new value has to be copied into the old tensor: `token.copy_(next_token)`.
+:::
+
+::: {.callout-note collapse="true" title="Compilation removed most of the kernels. Why might the step not be several times faster?"}
+Because the time of a step is not only launches. The kernels that remain still have to read the weights and do the arithmetic, and that part is untouched. Fewer launches remove only the fixed cost of the launches that are gone.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: a captured graph makes the GPU do less work, which is why the step is faster."}
+The GPU does exactly the same work. A recording of the plain step replays the very same kernels on the very same data, and the scores come out identical to the last bit. What disappears is the time the GPU spent idle between kernels while Python and the driver prepared the next launch.
+:::
+
+## What to remember
+
+- A decode step for one sequence is well over a thousand kernel launches, and each launch has a fixed price that does not shrink with the data.
+- Fusion does the same arithmetic in fewer kernels. `torch.compile` fuses what it can see, and `scaled_dot_product_attention` is attention fused in advance.
+- A compiler and a recording both need a step whose shapes never change: a cache of fixed slots written in place, a mask for the empty slots, and the position as a tensor.
+- A CUDA graph records the kernels of one step and replays them with one call. It holds addresses and no decisions, so new inputs are copied into the old tensors.
+- Compiling costs tens of seconds before the first token, and each new shape costs again. Recording costs milliseconds, and a recording cannot notice that a shape has changed.
+- The gain is the overhead removed, so it is largest for one sequence on a machine with a slow processor, and shrinks as the batch grows and real work fills the step.

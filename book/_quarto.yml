@@ -30,6 +30,7 @@ book:
     - 14-smaller-weights.qmd
     - 15-forgetting-tokens.qmd
     - 16-choosing-the-next-token.qmd
+    - 17-less-overhead-per-step.qmd
 
 format:
   html:
