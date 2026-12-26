@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 336" role="img" aria-label="Time to first token for three ways of dividing four GPUs"><style>:root {
+  --bg: #FAFAF7;
+  --surface: #F1F0EA;
+  --ink: #111111;
+  --mute: #5E5E5A;
+  --accent: #E08A00;
+  --accent-soft: #FFE7B8;
+  --cached: #FFD37A;
+  --waste: #E4E2D8;
+  --grid: #D8D6CC;
+  --white: #FFFFFF;
+  --dim-S: #D6336C;
+  --dim-D: #1971C2;
+  --dim-H: #7048E8;
+  --dim-d: #0C8599;
+  --dim-L: #8D5524;
+  --dim-V: #2F9E44;
+  --dim-B: #495057;
+  --dim-1: #9A9A94;
+  --dim-P: #C2410C;
+  --dim-G: #5C940D;
+  --syn-kw: #B4307A;
+  --syn-fn: #1971C2;
+  --syn-str: #2F7D32;
+  --syn-num: #B35C00;
+  --syn-com: #7A7A72;
+  --syn-self: #7048E8;
+  --font-display: "Bricolage Grotesque", "Inter", system-ui, sans-serif;
+  --font-body: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+
+.f-wire { fill: none; stroke: var(--ink); stroke-width: 1.4; }
+.f-head { fill: var(--ink); }
+.f-panel { fill: var(--surface); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 6 4; }
+.f-cell { fill: var(--white); stroke: var(--grid); stroke-width: 0.8; }
+.f-cell.cached { fill: var(--cached); }
+.f-cell.waste { fill: var(--waste); }
+.f-cell.hot { fill: var(--accent); }
+.f-cell.mask { fill: var(--surface); }
+.f-gridline { stroke: var(--grid); stroke-width: 0.6; }
+.f-edge { stroke-width: 2.6; stroke-linecap: square; }
+.f-shadow { fill: var(--white); stroke: var(--ink); stroke-width: 0.8; }
+.f-lbl { font-family: var(--font-display); font-size: 14px; fill: var(--ink); }
+.f-lbl.small { font-size: 13px; }
+.f-lbl.head { font-size: 17px; font-weight: 600; }
+.f-lbl.mute { fill: var(--mute); }
+.f-lbl.big { font-size: 22px; font-weight: 700; }
+.f-mono { font-family: var(--font-mono); font-size: 13px; fill: var(--ink); }
+.f-dim { font-family: var(--font-body); font-style: italic; font-weight: 700; font-size: 15px; }
+.f-op { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-box { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-box.soft { fill: var(--surface); }
+.f-tag { fill: var(--ink); }
+.f-taglbl { font-family: var(--font-mono); font-size: 12px; font-weight: 600; fill: var(--bg); }
+.f-box.dark { fill: var(--ink); }
+.f-lbl.inv { fill: var(--bg); }
+.f-chip { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-chip.hot { fill: var(--accent); }
+.f-chip.ghost { fill: none; stroke: var(--mute); stroke-dasharray: 4 3; }
+.f-badge { fill: var(--ink); }
+.f-badgelbl { font-family: var(--font-mono); font-size: 12px; font-weight: 600; fill: var(--bg); }
+.f-axis { stroke: var(--ink); stroke-width: 1.2; }
+.f-rule { stroke: var(--grid); stroke-width: 1; stroke-dasharray: 3 4; }
+.f-tick { font-family: var(--font-mono); font-size: 11.5px; fill: var(--mute); }
+.f-tick.strong { fill: var(--ink); font-weight: 600; }
+.f-series { fill: none; stroke-width: 2.6; }
+.f-series.a { stroke: var(--ink); } .f-series.b { stroke: var(--accent); }
+.f-dot.a { fill: var(--ink); } .f-dot.b { fill: var(--accent); }
+.f-bar { fill: var(--accent); stroke: var(--ink); stroke-width: 1.4; }
+.f-bar.ink { fill: var(--ink); }
+.f-edge.eS { stroke: var(--dim-S); } .f-dim.dS { fill: var(--dim-S); }
+.f-edge.eD { stroke: var(--dim-D); } .f-dim.dD { fill: var(--dim-D); }
+.f-edge.eH { stroke: var(--dim-H); } .f-dim.dH { fill: var(--dim-H); }
+.f-edge.ed { stroke: var(--dim-d); } .f-dim.dd { fill: var(--dim-d); }
+.f-edge.eL { stroke: var(--dim-L); } .f-dim.dL { fill: var(--dim-L); }
+.f-edge.eV { stroke: var(--dim-V); } .f-dim.dV { fill: var(--dim-V); }
+.f-edge.eB { stroke: var(--dim-B); } .f-dim.dB { fill: var(--dim-B); }
+.f-edge.e1 { stroke: var(--dim-1); } .f-dim.d1 { fill: var(--dim-1); }
+.f-edge.eP { stroke: var(--dim-P); } .f-dim.dP { fill: var(--dim-P); }
+.f-edge.eG { stroke: var(--dim-G); } .f-dim.dG { fill: var(--dim-G); }
+</style><rect width="720" height="336" fill="var(--bg)"/><defs><marker id="f-ah" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 Z" class="f-head"/></marker></defs><text x="176" y="44" class="f-lbl" text-anchor="end">1 prefill + 3 decode</text><rect x="190" y="30" width="319.183" height="18" rx="0" class="f-bar ink"/><text x="517.183" y="44" class="f-tick strong" text-anchor="start">1,725 ms</text><text x="176" y="84" class="f-lbl" text-anchor="end">2 prefill + 2 decode</text><rect x="190" y="70" width="53.4561" height="18" rx="0" class="f-bar ink"/><text x="251.456" y="84" class="f-tick strong" text-anchor="start">289 ms</text><text x="176" y="124" class="f-lbl" text-anchor="end">3 prefill + 1 decode</text><rect x="190" y="110" width="29.7306" height="18" rx="0" class="f-bar ink"/><text x="227.731" y="124" class="f-tick strong" text-anchor="start">161 ms</text><text x="176" y="164" class="f-lbl" text-anchor="end">1 prefill + 3 decode</text><rect x="190" y="150" width="16.1179" height="18" rx="0" class="f-bar"/><text x="214.118" y="164" class="f-tick strong" text-anchor="start">87.1 ms</text><text x="176" y="204" class="f-lbl" text-anchor="end">2 prefill + 2 decode</text><rect x="190" y="190" width="8.8041" height="18" rx="0" class="f-bar"/><text x="206.804" y="204" class="f-tick strong" text-anchor="start">47.6 ms</text><text x="176" y="244" class="f-lbl" text-anchor="end">3 prefill + 1 decode</text><rect x="190" y="230" width="7.52771" height="18" rx="0" class="f-bar"/><text x="205.528" y="244" class="f-tick strong" text-anchor="start">40.7 ms</text><line x1="190" y1="22" x2="190" y2="258" class="f-axis"/><rect x="190" y="269" width="14" height="14" rx="0" class="f-bar ink"/><rect x="190" y="269" width="14" height="14" fill="none" stroke="var(--ink)" stroke-width="1"/><text x="212" y="281" class="f-lbl small" text-anchor="start">long prompts, short answers: 95th percentile time to first token</text><rect x="190" y="295" width="14" height="14" rx="0" class="f-bar"/><rect x="190" y="295" width="14" height="14" fill="none" stroke="var(--ink)" stroke-width="1"/><text x="212" y="307" class="f-lbl small" text-anchor="start">short prompts, long answers: 95th percentile time to first token</text></svg>
