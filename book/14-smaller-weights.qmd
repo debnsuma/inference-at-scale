@@ -1,0 +1,332 @@
+# Smaller weights {#sec-weights}
+
+::: lede
+A model's weights are the largest fixed thing a server holds, and every token it writes is paid for by reading all of them once. Storing each weight in fewer bits makes the model fit where it did not, leaves more room for caches, and can make every decode step shorter. This chapter rounds the weights of a real model by hand, in every standard way, and measures what each way does to memory, to speed and to the words the model chooses.
+:::
+
+## The part of memory that never changes
+
+@sec-kv divided a GPU's memory into two parts. One is the KV cache, which belongs to a conversation and grows with every token. The other is the weights, which are loaded once and shared by everyone. The chapter on a smaller cache went after the first part and stored each cached number in 8 or 4 bits. This chapter does the same to the second.
+
+It is fair to ask why. The weights of `{{< var model >}}` take {{< var c14.speed.spark.f16.gb >}} GB, a small slice of a large machine. There are three reasons, and they grow with the model.
+
+The first is whether the model fits at all. A model with seventy billion weights needs 140 GB at 16 bits a weight, more than any single GPU in this book has. At 4 bits it needs 35 GB.
+
+The second is what is left over. Every gigabyte the weights give back is a gigabyte for caches, and @sec-kv showed that caches decide how many people a machine can serve at once.
+
+The third is speed. The chapter on measuring found that a decode step for one sequence does very little arithmetic for each byte it touches, so its time is set by how fast the machine can bring bytes out of memory. The bytes it brings are the weights: all of them, once for every token. Halve them and, on a machine that is waiting for its memory, each step should take about half as long. Whether it does is one of the things this chapter measures, and the answer has two halves.
+
+::: {#fig-c14-sizes}
+{{< include _generated/fig_c14_sizes.html >}}
+
+The weights of `{{< var model >}}` as held in memory in four formats, drawn to scale. The 8-bit and 4-bit bars keep the matrices of the model's blocks as integers and the rest in 16 bits. All four are measured, not computed.
+:::
+
+Storing a number in fewer bits than it was trained with is called **quantisation**. The model used here is published in 16-bit floats, and that is already a quantisation of the 32 bits most training arithmetic uses. The question is how much further it can go, to 8 bits and to 4, and what has to be decided along the way.
+
+## Rounding to a step
+
+The chapter on a smaller cache already introduced the basic move, so here it is briefly, with weights in place of keys.
+
+Take four weights: 0.12, -0.03, 0.51 and -0.26. To store them in 4 bits each, there are only 16 different bit patterns to spend. Use 15 of them for the whole numbers from -7 to 7. The largest weight in size is 0.51, so let the integer 7 stand for 0.51. Then each integer step is worth 0.51 / 7 = 0.073. That number is the **step**, also called the scale.
+
+To write a weight, divide it by the step and round: 0.12 becomes 2, -0.03 becomes 0, 0.51 becomes 7, -0.26 becomes -4. To read it back, multiply by the step: 0.146, 0, 0.51 and -0.291. What is stored is four small integers and one step. What was lost is the difference between each weight and its nearest level, which is never more than half a step.
+
+$$q = \text{round}\left(\frac{w}{\text{step}}\right) \qquad w' = q * \text{step} \qquad \text{step} = \frac{\text{largest } |w|}{2^{\text{bits} - 1} - 1}$$
+
+With 8 bits the integers run from -127 to 127 and the step is eighteen times smaller. Each bit removed doubles the step, and so doubles the typical error. @fig-c14-quantise shows the function that does this in the chapter's code.
+
+::: {#fig-c14-quantise .column-page-right}
+{{< include _generated/panel_c14_quantise.html >}}
+
+Writing a weight matrix in a few bits and reading it back. The function has two branches, which differ only in where the levels are placed.
+:::
+
+1. **Find the range.** The largest weight in size decides how far the levels must reach. The variable `dims` decides whose largest weight that is: each row's, or the whole matrix's.
+2. **Divide it into levels.** The range divided by the number of levels is the step.
+3. **Round.** Every weight becomes the whole number of steps nearest to it, and `clamp` keeps it inside the integers the bit width has.
+4. **Read.** One multiplication brings the integer back to a float close to the original.
+
+Everything else in this chapter is a decision about one of these lines: who shares a step, where the levels sit, how far they reach, and whether the stored number is an integer at all. Each is tried on one real matrix first, and then on the whole model.
+
+## Who shares a step
+
+The four weights of the example shared one step. A real matrix has millions of weights, and the first decision is how many of them should share.
+
+The matrix used in this section is one from the middle of the model: {{< var c14.one.name >}}, with {{< var c14.one.out >}} rows and {{< var c14.one.in >}} columns, {{< var c14.one.millions >}} million weights. Each row of it produces one number of the layer's output, by multiplying the row with the input and adding up.
+
+The simplest choice is one step for the whole matrix, called **per-tensor** quantisation. Then the step is set by the single largest weight among all the millions. The trouble is the same one that the chapter on a smaller cache met with keys: a few entries are far larger than the rest. In this matrix a typical weight has a size of {{< var c14.one.typical >}}, and the largest is {{< var c14.one.matrix_peak >}}, {{< var c14.one.peak_over_typical >}} times as large. A grid that reaches the largest has almost no levels left where the typical weights are.
+
+The alternative is one step for every row, called **per-channel** quantisation, a channel being one output of the layer. A row whose weights are all small then gets a fine grid of its own, and a row with a large weight pays for it alone. The largest entry of a row in this matrix ranges from {{< var c14.one.row_min >}} to {{< var c14.one.matrix_peak >}}, with the middle row at {{< var c14.one.row_median >}}.
+
+::: {#fig-c14-snap}
+{{< include _generated/anim_c14_snap.html >}}
+
+One row of the matrix as a histogram: the horizontal position is the value of a weight, the height is how many weights have that value. Vertical lines are the levels of a 4-bit grid. Marigold bars show where the weights end up once they are rounded.
+:::
+
+There is a reason the sharing goes by row and not by column, and it matters for speed. The output of row $i$ is a sum over the row, and a step shared by the whole row can be taken outside that sum:
+
+$$y_i = \sum_j w'_{ij} * x_j = \text{step}_i * \sum_j q_{ij} * x_j$$
+
+So the sum can be done on the small integers, and the step applied once at the end. A step that changed from column to column would be stuck inside the sum.
+
+Rows can also be cut finer. A row of several thousand weights can be divided into pieces of, say, 128 neighbouring weights, each with its own step. That is **per-group** quantisation. It costs more steps to store: a 16-bit step for every 128 weights adds an eighth of a bit to each weight. In the code it is a reshape, since a piece of a row is just a shorter row.
+
+The first script tries the choices on the matrix. For each it prints two errors. The **weight error** is the distance between the rounded matrix and the original, as a share of the original's size. The **output error** is the same for the matrix's output on real inputs, collected by running a text through the model and keeping what arrives at this matrix. The second is what the rest of the model feels.
+
+{{< include _generated/out_c14_one_matrix.html >}}
+
+Read the 8-bit lines first. With one step for the matrix the output error is {{< var c14.one.b8_matrix.output >}}%, and with a step for each row it is {{< var c14.one.b8_row.output >}}%. Now the 4-bit lines. With one step for the matrix, {{< var c14.one.b4_matrix.zeros >}}% of the weights are stored as zero, and an output error of {{< var c14.one.b4_matrix.output >}}% says that almost nothing of the matrix is left. A step for each row brings that to {{< var c14.one.b4_row.output >}}%. The same number of bits is being spent. The only change is who shares a step.
+
+The two errors, on the weights and on the output, stay close to each other throughout this output. Remember that, because it stops being true once the whole model is involved.
+
+## Centred or stretched
+
+The grid so far is **symmetric**: it reaches equally far on both sides of zero, and the integer 0 stands for the weight 0. That suits numbers that are spread evenly around zero. It wastes levels on numbers that are not.
+
+Take four values that are all positive: 0.3, 0.72, 1.14 and 1.8. A symmetric 4-bit grid reaches from -1.8 to 1.8, and the seven negative levels are never used. An **asymmetric** grid puts its 16 levels where the values are, from the smallest to the largest: 0.3 to 1.8 in 15 steps of 0.1. The integers now run from 0 to 15, and one more number is stored beside the step, the **zero point**: the integer that stands for the value 0. Here it is -3, because 0.3 is 3 steps above zero and must land on the integer 0.
+
+$$q = \text{round}\left(\frac{w}{\text{step}}\right) + \text{zero} \qquad w' = (q - \text{zero}) * \text{step}$$
+
+The four values become 0, 4, 8 and 15, and read back as 0.3, 0.7, 1.1 and 1.8. The symmetric grid, with its step of 0.257, would have given 0.257, 0.771, 1.029 and 1.8. This is the second branch of the function in @fig-c14-quantise.
+
+The script printed both for the matrix. At 4 bits with a step for each row, the output error is {{< var c14.one.b4_row.output >}}% symmetric and {{< var c14.one.b4_row_asym.output >}}% asymmetric. The gain is modest, and the animation above shows why: the weights of a row form a bell centred on zero, so there is no empty side to reclaim. What the asymmetric grid gains here is a sixteenth level, where the symmetric one has fifteen, and a slightly better fit when a row's largest positive and largest negative weight differ in size. The fewer the levels, the more one extra level is worth. Where an asymmetric grid really earns its keep is on numbers that live on one side of zero, which the weights of this model do not.
+
+## Covering less than the whole range
+
+The third decision is how far the levels should reach. So far they reach the largest weight. But the largest weight of a row is one weight, and thousands of others sit much closer to zero. Pulling the outer levels inward brings all the levels closer together, which helps the many, and squashes the few weights left outside onto the outermost level, which hurts those few. This is **clipping**.
+
+The last lines of the output above sweep it for 4 bits. Covering {{< var c14.one.best_clip >}} of each row's range gives the smallest output error on this matrix, {{< var c14.one.best_clip_output >}}%, against {{< var c14.one.b4_row.output >}}% for the full range. Go further and the error climbs again, because too many weights are being squashed. The last two frames of @fig-c14-snap show the same trade on one row.
+
+So there is a best amount of clipping, and there is no reason for it to be the same for every row or every matrix. This script used one amount for all the rows of one matrix.
+
+## Eight bits as an integer or as a float
+
+One assumption has gone unquestioned: that the stored number is an integer, so that the levels are evenly spaced. A float is not like that. It stores a short number and a power of two to multiply it by, so its levels are close together near zero and far apart for large numbers.
+
+The same design exists in 8 bits. One bit holds the sign, four bits choose a power of two, and three bits choose one of 8 values between that power of two and the next. Between 1 and 2 it has 8 levels, and between 64 and 128 it has 8 levels too, 64 times further apart. Its largest value is 448. Rounding to it by hand takes four lines:
+
+{{< include _generated/code_c14_fp8.html >}}
+
+::: {#fig-c14-ladders}
+{{< include _generated/fig_c14_ladders.html >}}
+
+Every level of three formats between zero and the largest value they are asked to hold, to scale. The lower half enlarges the first sixteenth of the line.
+:::
+
+@fig-c14-ladders makes the difference visible. Over the whole range the 8-bit integer and the 8-bit float have about the same number of levels. The integer spreads them evenly. The float piles them up near zero: in the first sixteenth of the range it has {{< var c14.fmt.fp8_low >}} levels where the integer has {{< var c14.fmt.int8_low >}}. So an integer makes the same absolute error everywhere, which is tiny for a large weight and can be a good part of a small one. A float makes the same error relative to the size of each number, a few percent whether the number is large or small.
+
+Which is better depends on where the weights are. The second script splits the weights of the matrix into small, medium and large, measured against the largest entry of their own row, and reports how far off each format leaves each band.
+
+{{< include _generated/out_c14_formats.html >}}
+
+Look at the three bands under each format. The integer is off by {{< var c14.fmt.i8.small >}}% on the small weights, {{< var c14.fmt.i8.medium >}}% on the medium ones and {{< var c14.fmt.i8.large >}}% on the large ones: the same absolute error, which matters less the larger the weight. The scaled float is off by about {{< var c14.fmt.fp8.medium >}}% in every band. On the small weights the float is the more exact of the two. On the large weights the integer is, by a wide margin.
+
+The error of the whole matrix follows the large weights, because a few percent of a large number is a large error. So the integer ends at {{< var c14.fmt.i8.error >}}% of the matrix and the scaled float at {{< var c14.fmt.fp8.error >}}%. For a bell of weights with a step per row, an 8-bit integer is the more accurate way to spend 8 bits.
+
+The float has two things in its favour, and the output shows the first. Used with no scale at all, each weight simply rounded to the nearest 8-bit float, its error is {{< var c14.fmt.fp8_raw.error >}}%, almost the same as with a scale per row. A float carries its own scale inside every number, so it does not depend on anyone choosing a range well, and one outlier cannot spoil the weights around it. The second is hardware: some recent GPUs have arithmetic for this format built in, as all of them do for 16 bits, so a model held in it needs no conversion before the multiplication. The installed PyTorch can store this type but cannot multiply with it, so that speed is not measured in this chapter.
+
+## Does the model still say the same thing?
+
+An error of a few percent on one matrix says little about the model. The errors of 196 matrices pass through 28 layers, and what matters is what comes out at the end. Three kinds of score are in common use.
+
+**Perplexity** asks how well the model predicts real text. Give it a passage and look, at every position, at the probability it assigned to the token that actually came next. Average the logarithms of those probabilities and undo the logarithm. A model that was always certain and always right would score 1, and one that spread its guess evenly over ten tokens would score 10. Lower is better.
+
+**Token agreement** asks a blunter question, the one a user would notice: at each position, is the model's most likely next token still the same one? This chapter reports the share of positions where the choice changed.
+
+A **task score** runs the model on a set of questions with known answers and counts the correct ones. It is the most direct of the three and by far the most expensive, and it is not measured here.
+
+The first two fit in one small function, which reads a text once and returns both:
+
+{{< include _generated/code_c14_score.html >}}
+
+The third script rounds every weight matrix inside the model's 28 blocks, {{< var c14.whole.spark.matrices >}} matrices holding {{< var c14.whole.spark.share >}}% of the model's weights, in nine different ways. After each it scores the model on a passage of {{< var c14.whole.spark.tokens >}} tokens that mixes description, a recipe, a little code, dialogue and figures. The rounded weights are written back as 16-bit floats, so the arithmetic is unchanged and only the values differ. The table of token embeddings, which is the rest of the model, is left alone.
+
+{{< include _generated/out_c14_whole.html >}}
+
+::: {#fig-c14-changed}
+{{< include _generated/fig_c14_changed.html >}}
+
+How often the model's most likely next token changed. From left to right the bars use fewer bits. "mat" is one step for each matrix, "row" a step for each row, "g" a step for every group of 128 weights, and "a" marks an asymmetric grid.
+:::
+
+::: {#fig-c14-perplexity}
+{{< include _generated/fig_c14_perplexity.html >}}
+
+Perplexity on the same passage, with the same names. The first bar is the model in its original 16 bits.
+:::
+
+Start with the yardstick on the third line of the output, which is also the first bar of @fig-c14-changed. Nothing was rounded there. The weights are the original ones, and only the arithmetic was done in 32 bits instead of 16. The perplexity did not move, and still {{< var c14.whole.spark.changed32 >}}% of the choices changed. Those are positions where two candidate tokens were almost tied, so that the smallest disturbance decides between them. Every "choices changed" in this chapter should be read against that floor. A method that lands near it has changed the model about as much as doing the same sums in a different precision.
+
+Eight bits with a step for each row lands there: {{< var c14.whole.spark.b8_row.changed >}}% of the choices, and a perplexity of {{< var c14.whole.spark.b8_row.ppl >}} against {{< var c14.whole.spark.base >}}. Eight bits with one step for each matrix does not. It stores the same number of bytes, and {{< var c14.whole.spark.b8_matrix.changed >}}% of the choices change. The 8-bit float sits between the two at {{< var c14.whole.spark.fp8.changed >}}%, in line with its larger error on the single matrix.
+
+Four bits is the instructive case. With one step for each matrix the perplexity is {{< var c14.whole.spark.b4_matrix.ppl >}}. The vocabulary has about 150,000 tokens, so a model that guessed blindly would score about 150,000. This is far worse than guessing: the model is confidently wrong at every position. It is the reason that bar is left out of the charts. With a step for each row the model speaks again, at a perplexity of {{< var c14.whole.spark.b4_row.ppl >}}. That is no small disturbance, though: {{< var c14.whole.spark.b4_row.changed >}}% of its choices changed. It is a different and noticeably worse model. Cutting each row into groups of 128 costs an eighth of a bit per weight and brings the perplexity to {{< var c14.whole.spark.b4_group.ppl >}}, with {{< var c14.whole.spark.b4_group.changed >}}% of choices changed. An asymmetric grid helps a little more each time. At 3 bits the best of these recipes gives a perplexity of {{< var c14.whole.spark.b3_group_asym.ppl >}}, which is not a usable model.
+
+Two cautions. This is the plainest rounding there is, on a small model, which has less spare capacity to absorb the damage than a large one, and how a larger model fares is not measured here. And the scores come from {{< var c14.whole.spark.tokens >}} tokens, so a difference of a point or two between neighbouring bars means nothing.
+
+## Looking at real inputs before rounding
+
+Everything so far looked only at the weights. That is the appeal of the method: a model can be quantised in seconds by someone who has nothing but its file. It is called **post-training** quantisation, because training is over and the weights are simply rounded.
+
+It leaves information unused, though. A row of a matrix is never used alone. It is multiplied by the inputs that reach it, and an error on a weight that meets large inputs does more damage than the same error on a weight that meets small ones. So the quantity worth keeping small is the error of the row's output, not the error of the row.
+
+To know the inputs, run a little text through the model and record what arrives at every matrix. This is **calibration**. It is not training: no weight is changed by it.
+
+The fourth script uses calibration to settle how much of each row's range to cover, separately for every row. For every row it tries eight amounts of clipping and keeps the best. It does this twice. Without data, "best" means the rounded row is closest to the original. With calibration, "best" means the row's output is closest, on the recorded inputs. The two differ by one line:
+
+{{< include _generated/code_c14_best_clip.html >}}
+
+The calibration text is a different passage from the one used for scoring, so the quantiser is never marked on the text it was tuned with.
+
+{{< include _generated/out_c14_calibrate.html >}}
+
+::: {#fig-c14-calibrate}
+{{< include _generated/fig_c14_calibrate.html >}}
+
+Choices changed with a step per row, at 4 bits and at 3, when each row covers its full range, a clip chosen from the weights alone, and a clip chosen with calibration.
+:::
+
+Take the three 4-bit lines in order. With the full range the perplexity is {{< var c14.cal.spark.b4_full.ppl >}}, as before. With the clip chosen from the weights alone it is {{< var c14.cal.spark.b4_nodata.ppl >}}: far worse than not clipping at all. With the clip chosen by calibration it is {{< var c14.cal.spark.b4_data.ppl >}}, and the share of changed choices falls from {{< var c14.cal.spark.b4_full.changed >}}% to {{< var c14.cal.spark.b4_data.changed >}}%. That is about as good as cutting every row into groups of 128, and it stores nothing extra.
+
+The middle line is the one to think about. Every row was given the clip that leaves its rounded weights closest to the originals, which sounds like exactly the right thing to do, and the model fell apart. The two searches even clip by the same amount on average, {{< var c14.cal.spark.b4_nodata.clip >}} and {{< var c14.cal.spark.b4_data.clip >}} of the range. They differ in which rows they clip. On the single matrix the weight error and the output error moved together. Across the model they do not. The likely reason is that the inputs of a matrix are very uneven: a few are much larger than the rest, and the weights that meet them matter far more than their size suggests. Measured on the weights, squashing such a weight is cheap. Measured on the outputs, it is ruinous. Only the recorded inputs can tell.
+
+The 3-bit lines repeat the lesson with larger numbers: {{< var c14.cal.spark.b3_full.ppl >}} with the full range, {{< var c14.cal.spark.b3_data.ppl >}} with calibration. From broken to merely bad, by choosing one clip value for each of several hundred thousand rows with the help of {{< var c14.cal.spark.tokens >}} tokens of text.
+
+Stronger methods exist along the same line, and they are described here but not measured. Since the target is the output of a row, its weights need not be rounded independently: after one weight is rounded up, its neighbours can be nudged to cancel the error that caused on the recorded inputs, and so on along the row. Other methods rescale the columns that meet large inputs before rounding, so that those weights are kept more exactly.
+
+## Memory and speed, measured
+
+Until now the rounded weights were written back as 16-bit floats, which is right for measuring quality and saves nothing. To save memory the integers themselves must be what the GPU holds. The class below does that for one matrix. It keeps the integers and one step per row, and rebuilds the floats inside each call.
+
+{{< include _generated/code_c14_quant_linear.html >}}
+
+At 4 bits two integers are packed into every byte, as the chapter on a smaller cache did for keys and values. The fifth script loads the model four times, in 32-bit floats, in the 16-bit floats it is published in, and with every matrix of the blocks replaced by this class at 8 and at 4 bits. For each it reports the bytes held, the time of a decode step with {{< var c14.speed.spark.context >}} tokens of context, and the time to prefill {{< var c14.speed.spark.prefill_tokens >}} tokens.
+
+{{< include _generated/out_c14_speed.html >}}
+
+::: {#fig-c14-speed}
+{{< include _generated/fig_c14_speed.html >}}
+
+Tokens per second for one sequence on the {{< var spark.name >}}, by the format the weights are held in.
+:::
+
+Memory first. The model takes {{< var c14.speed.spark.f32.gb >}} GB in 32 bits, {{< var c14.speed.spark.f16.gb >}} GB in 16, {{< var c14.speed.spark.i8.gb >}} GB with 8-bit matrices and {{< var c14.speed.spark.i4.gb >}} GB with 4-bit ones. The last two steps are not quite halvings, because the table of token embeddings, which holds the other {{< var c14.whole.spark.rest >}}% of the model's weights, was left in 16 bits.
+
+Now the first two lines, where the GPU multiplies the stored format directly. Going from 32 bits to 16 halves the bytes a decode step has to read, and the step gets {{< var c14.speed.spark.f16_over_f32 >}} times faster. That is a real gain from nothing but smaller numbers, and it is less than twofold, because part of a decode step is fixed cost that has nothing to do with the weights. Prefill gains more, {{< var c14.speed.spark.prefill_f16_over_f32 >}} times. Prefill is limited by arithmetic, not by memory, and this GPU's 16-bit arithmetic is much faster than its 32-bit arithmetic.
+
+Then the 8-bit and 4-bit lines. The memory falls and the time per token rises: the 8-bit model is {{< var c14.speed.spark.i8_slower >}} times slower than the 16-bit one, and the 4-bit model {{< var c14.speed.spark.i4_slower >}} times. The class above explains it. On every call it reads the small integers, writes a full 16-bit copy of the matrix into memory, and then the multiplication reads that copy. More bytes move for each token than in the 16-bit model, not fewer. The 4-bit version also has to pull every byte apart into two numbers.
+
+| Weights held as | Spark, GB | Spark, ms per token | Spark, prefill ms | A100, ms per token | A100, prefill ms |
+|---|---:|---:|---:|---:|---:|
+| 32-bit float | {{< var c14.speed.spark.f32.gb >}} | {{< var c14.speed.spark.f32.ms >}} | {{< var c14.speed.spark.f32.prefill >}} | {{< var c14.speed.a100.f32.ms >}} | {{< var c14.speed.a100.f32.prefill >}} |
+| 16-bit float | {{< var c14.speed.spark.f16.gb >}} | {{< var c14.speed.spark.f16.ms >}} | {{< var c14.speed.spark.f16.prefill >}} | {{< var c14.speed.a100.f16.ms >}} | {{< var c14.speed.a100.f16.prefill >}} |
+| 8-bit integer | {{< var c14.speed.spark.i8.gb >}} | {{< var c14.speed.spark.i8.ms >}} | {{< var c14.speed.spark.i8.prefill >}} | {{< var c14.speed.a100.i8.ms >}} | {{< var c14.speed.a100.i8.prefill >}} |
+| 4-bit integer | {{< var c14.speed.spark.i4.gb >}} | {{< var c14.speed.spark.i4.ms >}} | {{< var c14.speed.spark.i4.prefill >}} | {{< var c14.speed.a100.i4.ms >}} | {{< var c14.speed.a100.i4.prefill >}} |
+
+So the question from the start of the chapter has two answers. Fewer bits always mean fewer bytes held, and that was measured. Fewer bytes moved for each token needs a multiplication that reads the small format directly: one that unpacks a few thousand weights at a time into the processor's own fast memory, uses them and moves on, without ever writing a 16-bit matrix. Plain PyTorch has no such operation. Libraries that provide one exist for this purpose, and their speed is not measured in this chapter. What is measured is the step from 32 to 16 bits, which shows the kind of gain on offer and where it stops.
+
+The same script on the {{< var a100.name >}} fills the right half of the table. There the decode step hardly changes between 32 and 16 bits, {{< var c14.speed.a100.f32.ms >}} and {{< var c14.speed.a100.f16.ms >}} ms. On that machine a step of this small model is nearly all fixed cost, as @sec-kv also found, so halving the bytes leaves nothing to shorten. Prefill, which is arithmetic, gets {{< var c14.speed.a100.prefill_f16_over_f32 >}} times faster. The integer versions pay for their conversion there as well.
+
+The last lines of the output count how many tokens each version wrote before its text departed from the 16-bit model's: {{< var c14.speed.spark.f32.same >}} for the 32-bit model, {{< var c14.speed.spark.i8.same >}} for the 8-bit one and {{< var c14.speed.spark.i4.same >}} for the 4-bit one, out of {{< var c14.speed.spark.steps >}}. Read the first of those numbers before trusting the others. The 32-bit model has exactly the same weights, and one near-tie is enough to send its text another way. An exact match of generated text is a brittle score, which is why this chapter counts changed choices position by position instead.
+
+## Quantising what flows through
+
+So far only the weights were rounded, and the numbers flowing through the model, its **activations**, stayed in 16-bit floats. That is **weight-only** quantisation. It is what nearly every quantised language model on a GPU uses, because the weights are where the bytes are.
+
+The other kind rounds the activations too, so that a layer multiplies integers by integers, which is where most of the speed of a quantised model comes from on processors and small devices. Activations bring a problem that weights do not have. A weight is known in advance. An activation is different for every prompt, so its range has to come from somewhere.
+
+- A **dynamic** range is measured on each input as it arrives. It always fits, and it costs a pass over the data before anything can be rounded.
+- A **static** range is measured once, on a calibration text, and fixed. It costs nothing when serving, and it is wrong whenever a real input goes beyond what the calibration text contained.
+
+The sixth script looks inside the feed-forward part of layer {{< var c14.act.layer >}}, at two tensors. The first comes straight out of the layer's gate function, which never returns a value below -0.28. It is the kind of one-sided tensor that an asymmetric grid is meant for.
+
+{{< include _generated/out_c14_activations.html >}}
+
+::: {#fig-c14-one-sided}
+{{< include _generated/fig_c14_one_sided.html >}}
+
+A 4-bit grid laid over the output of the gate, to scale. The marigold bar is where the values are.
+:::
+
+The values after the gate run from {{< var c14.act.low >}} to {{< var c14.act.high >}}. A symmetric 4-bit grid spends half its reach on negative values that cannot occur and uses {{< var c14.act.b4_sym.levels >}} of its 15 levels. The asymmetric grid uses all {{< var c14.act.b4_asym.levels >}}. At 8 bits the error falls from {{< var c14.act.b8_sym.error >}}% to {{< var c14.act.b8_asym.error >}}%, and at 4 bits from {{< var c14.act.b4_sym.error >}}% to {{< var c14.act.b4_asym.error >}}%. For weights the choice made little difference. Here it is worth most of a bit, for the price of one stored integer. The 4-bit errors are large either way, because most values after the gate are tiny and a few are large, and sixteen levels cannot serve both.
+
+The second tensor is what enters the layer's last matrix, the matrix of the earlier sections. It is rounded to 8 bits with an asymmetric range chosen in four ways. With one dynamic range for the whole call, the output error is {{< var c14.act.call.output >}}%. Eight-bit weights on this same matrix cost {{< var c14.one.b8_row.output >}}%. Activations are harder than weights: a handful of entries reach the ends of the range printed in the output and nearly all the others are a small fraction of that, so a range that covers everything leaves coarse levels where the values are. A range for each token, in the spirit of a step for each row, brings the error down to {{< var c14.act.token.output >}}%.
+
+The two static ranges were fixed in advance from the calibration text, and give {{< var c14.act.static.output >}}% and {{< var c14.act.static_cut.output >}}%. Neither covers this text completely, which reaches further than the calibration text did, and neither does worse than the dynamic range that covers all of it. It is the lesson of clipping again: reaching the extremes is not the goal.
+
+The last part of the output does a whole layer in integers. The weights are 8-bit with a step per row. The input is 8-bit with one asymmetric range. The zero point is subtracted, the integers are multiplied and added up as integers, and only then are the two steps applied:
+
+{{< include _generated/code_c14_integers.html >}}
+
+The integer result is the same as the rounded numbers multiplied as floats. It differs from the exact output by {{< var c14.act.int_error >}}%, which is the error of the single activation range seen above and not of the integer arithmetic. One line of the output deserves a second look: the largest running total was {{< var c14.act.largest_total >}}. An 8-bit integer holds at most 127. Multiplying two 8-bit numbers and adding thousands of the products needs far more room, so the sums are kept in 32 bits. The inputs and the weights are small. The accumulator is not.
+
+This was one layer, on the CPU, to show that the arithmetic is exact. PyTorch has no integer matrix multiplication on the GPU, so the speed of integer arithmetic is not measured in this chapter.
+
+## Rounding during training
+
+Every method above takes a finished model and tries to disturb it as little as possible. At 3 bits that was not enough, because the weights were never asked to sit near so few levels.
+
+The remaining option is to ask them. In **quantisation-aware training** the rounding is switched on while the model is still learning. Each forward pass uses the rounded weights, so the loss reflects what the rounded model would do, and training moves the underlying weights to where rounding does least harm.
+
+There is one obstacle. Training follows gradients, and rounding has none worth the name: move a weight a little and its rounded value does not change at all, until it jumps. The standard way round this is to round on the way forward and to pretend, on the way back, that no rounding happened. It is one line:
+
+{{< include _generated/code_c14_straight.html >}}
+
+The expression `w + (rounded - w).detach()` has the value of `rounded`, and because the part in brackets is detached, its gradient is the gradient of `w`.
+
+Retraining a language model is far outside what a chapter can run, so the last script shows the mechanism on a small network instead. It learns to copy the choice a fixed teacher network makes among ten classes. One copy is trained in floats and rounded at the end. The other does its last {{< var c14.qat.extra >}} steps with rounding switched on. Both have had the same number of steps.
+
+{{< include _generated/out_c14_training.html >}}
+
+::: {#fig-c14-training}
+{{< include _generated/fig_c14_training.html >}}
+
+How often the small network picks the teacher's class, when its weights are rounded after training and when it was trained with the rounding in place.
+:::
+
+In floats the network agrees with its teacher {{< var c14.qat.float >}}% of the time. At 4 bits it hardly matters when the rounding is applied: {{< var c14.qat.b4.after >}}% and {{< var c14.qat.b4.during >}}%. At 2 bits, which leaves each weight three levels, rounding the finished network leaves {{< var c14.qat.b2.after >}}% and training with the rounding keeps {{< var c14.qat.b2.during >}}%. This is a toy, and its numbers say nothing about any language model. The pattern is the general one: the fewer the bits, the more it pays to let training see the rounding, and the price is that someone must have the data and the machines to train.
+
+## The choices in one table
+
+Every quantised model is described by one answer to each of these questions.
+
+| Question | Options | Measured in script |
+|---|---|---|
+| What is rounded | weights only, or weights and activations | 03 and 06 |
+| When | after training, with or without calibration, or during training | 03, 04 and 07 |
+| How many bits | 16, 8, 4 or fewer | 03 and 05 |
+| Who shares a step | the matrix, a row, or a group within a row | 01 and 03 |
+| Where the levels sit | symmetric, or asymmetric with a zero point | 01 and 06 |
+| How far they reach | the full range, or clipped | 01 and 04 |
+| Where an activation's range comes from | dynamic, or static from calibration | 06 |
+| What the stored number is | an integer, or a small float | 02 and 03 |
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="Why is a step shared along a row of the weight matrix and not along a column?"}
+A row produces one output, as a sum over the row. A step shared by the whole row can be taken outside that sum, so the sum runs on integers and the step is applied once. A step per column would have to be applied to every term inside the sum.
+:::
+
+::: {.callout-note collapse="true" title="A tensor holds values between 0 and 6. Which grid suits it, and what extra number must be stored?"}
+An asymmetric grid, which places all its levels between 0 and 6. A symmetric grid would spend half its levels on negative values that never occur. The extra number is the zero point: the integer that stands for the value 0.
+:::
+
+::: {.callout-note collapse="true" title="What does calibration change in a model's weights?"}
+Nothing directly. Calibration runs text through the model and records the inputs each matrix receives. Those recordings are used to make decisions about rounding, such as how much of a row's range to cover. No training step is taken.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: storing the weights in 8 bits halves the bytes read per token, so decoding is twice as fast."}
+It is true only if the multiplication reads the 8-bit weights directly. The plain version in this chapter turns them back into 16-bit floats before each multiplication, which adds bytes moved instead of removing them, and it measured slower. And even with a kernel that reads the packed bytes, a decode step has fixed costs that do not shrink with the weights, so the gain is less than twofold.
+:::
+
+## What to remember
+
+- Quantising weights is rounding each one to a whole number of steps. The decisions are who shares a step, where the levels sit, how far they reach, and what kind of number is stored.
+- A step per row costs almost nothing to store and is the difference between a working 4-bit model and a broken one. Finer groups help again.
+- Symmetric grids suit weights, which are centred on zero. Asymmetric grids suit one-sided activations.
+- Judge a quantised model by its outputs: perplexity, how often the next-token choice changes, and task scores. Errors on a single matrix do not say what the model will do.
+- Calibration uses real inputs to decide how to round. Training with the rounding in place goes further, and is what makes very few bits possible.
+- Fewer bits always save memory. They save time only when the multiplication reads the small format directly.
