@@ -1,0 +1,307 @@
+# Forgetting tokens {#sec-forget}
+
+::: lede
+Every way of shrinking the KV cache met so far keeps a row for every token and makes the rows cheaper. This chapter does the other thing: it throws rows away. The memory that comes back is easy to count. What the model loses with it is not, so most of the chapter is spent measuring that, and the first measurement is a surprise.
+:::
+
+## The factor nobody has touched
+
+@sec-kv ended with a formula for the memory one conversation holds on the GPU:
+
+$$\text{cache bytes} = 2 * \dL * \dHkv * \dd * \dS * \text{bytes per value}$$
+
+Look at it as a list of things that could be made smaller. The number of layers [L]{.dL}, the number of key and value heads, and the head width [d]{.dd} belong to the model. They are chosen when the model is designed, and the chapters on a smaller cache per token showed what can still be done about them and about the bytes each value occupies. The chapter on paged blocks changed how the memory is handed out, not how much of it is needed.
+
+One factor is left, and it is the only one that keeps growing while the model runs: [S]{.dS}, the number of tokens so far. Every other number in the formula is fixed for the life of a conversation. [S]{.dS} goes up by one with every token read or written, and nothing in the cache of @sec-kv ever brings it down.
+
+::: {#fig-c15-formula}
+{{< include _generated/fig_c15_formula.html >}}
+
+The memory formula of @sec-kv for `{{< var model >}}`. Every factor but one is fixed while a conversation runs. This chapter reduces the one that grows.
+:::
+
+So ask the obvious question. Does the model need *all* of those rows? A person two thousand words into a report does not hold every word in mind. They remember the last few lines well, a handful of names and numbers from earlier, and the gist of the rest. If a model works in a similar way, most rows of the cache are paid for and hardly used.
+
+Everything in @sec-kv came with a guarantee: the cache stores results, it does not approximate them, and the text that comes out is identical. That guarantee ends here. A row that has been deleted can no longer be looked at, and a model that cannot look at something may choose a different next token. Dropping rows is the first technique in this part of the book that is **lossy**: it changes the answer.
+
+Saving memory this way takes a few lines of code. The work is in finding out how much of the answer changes, and which rows can go with the least damage. Two numbers describe the damage throughout.
+
+- **Next-token agreement.** Feed the same text to the model twice, once with the full cache and once with a reduced one, and at every position ask each for its most likely next token. Agreement is the share of positions where the two choices are the same.
+- **Perplexity.** At every position, look at the probability the model gave to the token that really came next in the text. Perplexity summarises those probabilities as, roughly, the number of tokens the model was hesitating between. A model that is sure and right scores near 1. A model choosing blindly among a thousand tokens scores 1,000. Lower is better, and unlike agreement it notices when confidence erodes even though the first choice survives.
+
+All measurements use one document of {{< var c15.tokens >}} tokens that ships with the code: a short story about three ferries in a harbour, written so that names and details introduced in the first paragraphs matter again much later.
+
+## Forgetting is a slice
+
+Begin with the mechanics, on the real model. In @sec-kv the cache was built by `torch.cat`, one row at a time. It is an ordinary pair of tensors in every layer, $K$ and $V$, each with one row per token. Nothing about them is sealed. To forget the oldest tokens, slice them off.
+
+::: {#fig-c15-slice}
+{{< include _generated/fig_c15_slice.html >}}
+
+The keys of one layer before and after the oldest rows are dropped, drawn to scale. The same slice is applied to the values, and to every layer.
+:::
+
+The first script reads {{< var c15.drop.prefill >}} tokens of the document, then predicts the next {{< var c15.drop.steps >}} tokens one at a time. On each step it feeds in the token that really comes next in the document, not the model's own guess, so that every variant is judged on exactly the same text. This is called **teacher forcing**, and every measurement in the chapter uses it. The function below does this once, and it is the whole mechanism.
+
+{{< include _generated/code_c15_predict.html >}}
+
+The two lines in the middle are the forgetting. Before each step every layer keeps only its newest rows, one fewer than the limit, so that once the new token adds its own row the cache holds exactly `window` rows. With `window=None` the function is the cached decode loop of @sec-kv.
+
+There is one more argument, `tell_position`, and it exists because of a trap. In this model, position is folded into attention itself: before a query and a key are compared, each is rotated by an angle that grows with its token's position, so that the comparison depends on how far apart the two tokens are. A key is stored already rotated, so the rows that survive the slice still carry their true positions. The danger is the *new* token. Left to itself, the model assumes that its position is the number of rows in the cache, which was always true until now. After the slice the cache holds {{< var c15.drop.rows_small >}} rows and the new token is more than a thousand tokens into the text. If nobody says so, its query is rotated as if it stood at position {{< var c15.drop.rows_small >}}, among rows that claim to come long after it.
+
+The script runs the function three ways: with the full cache, with the small cache and the true position, and with the small cache and no position.
+
+{{< include _generated/out_c15_drop.html >}}
+
+Read the memory lines first. The full cache ends at {{< var c15.drop.rows_full >}} rows and {{< var c15.drop.mb_full >}} MB. The small one holds {{< var c15.drop.rows_small >}} rows and {{< var c15.drop.mb_small >}} MB, {{< var c15.drop.ratio >}} times less, and it would hold the same {{< var c15.drop.mb_small >}} MB if the text ran on for a million tokens. The shapes on the third line show that nothing else moved: same heads, same head width, fewer rows.
+
+Then the last line. Without its true position, the model's choices match the full cache {{< var c15.drop.wrong >}}% of the time, which is to say almost never. This is not a subtle loss of quality. The output is noise, and nothing crashes or warns. Any code that removes rows from a cache has to track where the next token really is, and the remaining scripts all pass the position explicitly.
+
+Now the line above it, which is the surprise. With everything done correctly, with the newest {{< var c15.drop.window >}} tokens in view, the model agrees with its full-cache self on only {{< var c15.drop.right >}}% of the next tokens. More often than not it would have written a different word. A few hundred tokens of fresh context is far more than a person needs to continue a story sensibly. Something else is going on, and finding it takes a faster way of running the experiment.
+
+## A sliding window, and a faster way to measure it
+
+Keeping the newest rows and dropping the oldest is called a **sliding window**: as the text grows, the stretch of tokens the model can see slides forward with it. It is the simplest rule there is, and it turns a cache that grows without limit into one of fixed size. To judge it we need its agreement and perplexity at many window sizes, and stepping through the text one token at a time, as the first script did, is slow.
+
+There is a second way to look at a sliding cache that makes the measurement almost free. Ask, for each token of the text, which other tokens it was able to look at. With a full cache the answer is every token up to and including itself. With a cache of $W$ rows the answer is itself and the $W - 1$ tokens before it. Write that answer as a table with one row per token doing the looking and one column per token being looked at.
+
+::: {#fig-c15-tables}
+{{< include _generated/fig_c15_tables.html >}}
+
+Which token may look at which, for ten tokens. A sliding cache turns the triangle of @sec-kv into a band. The third table also keeps the first two tokens for good.
+:::
+
+The left table is the causal mask of @sec-kv, and the pass without a cache in that chapter used it to process a whole text at once. Hand the same pass the band in the middle, and each token is computed from exactly the tokens a sliding cache would have shown it, in every layer. The predictions must come out the same as stepping through with the cache, and one pass takes a fraction of the time. The table itself is two comparisons:
+
+{{< include _generated/code_c15_window_table.html >}}
+
+"Must come out the same" is a claim, and this book tests its claims. The tests that come with the code build a small transformer, step through a text with a sliding cache that really deletes rows, run one pass with the table, and require the two sets of scores to match. They do, for the plain window and for the variant that keeps the first tokens. The third script of the chapter repeats the comparison on the real model.
+
+With the table in hand the sweep is a short loop: for each window size, one pass with the band, then compare with the pass that saw everything.
+
+{{< include _generated/code_c15_sweep.html >}}
+
+The comparison is made on the last {{< var c15.scored >}} predictions of the document. By then every window in the sweep is smaller than the text behind it, so every one of them is truly forgetting something. Look only at the first block of the output for now.
+
+{{< include _generated/out_c15_window.html >}}
+
+Follow the numbers down the first block. With {{< var c15.win.w64.kept >}}% of the rows kept, the model agrees with its full-cache self {{< var c15.win.w64.a >}}% of the time. That much could be expected. But the numbers barely recover as the window grows. With a window of 1,024 rows, which is {{< var c15.win.w1024.kept >}}% of the whole text, agreement is still only {{< var c15.win.w1024.a >}}%. And the perplexity column is not showing a model that has become a little less sure. The full cache scores {{< var c15.full_ppl >}}. The windows score in the hundreds or far above, the range of a model that has stopped making sense of the text altogether.
+
+No story about forgotten facts explains this. Two thirds of the document is in view at the largest window, including everything recent. The model is not missing information. It is missing something it needs in order to *work*.
+
+## The first tokens are special
+
+The second block of that output is the same sweep with one change: the first {{< var c15.first >}} tokens of the text are never dropped. The cache holds the same number of rows as before. It spends {{< var c15.first >}} of them on the opening of the document and the rest on the newest tokens. In the table view this is the third grid of @fig-c15-tables: the band, plus two columns at the far left that stay lit all the way down.
+
+::: {#fig-c15-agreement}
+{{< include _generated/fig_c15_agreement.html >}}
+
+Agreement with the full cache on the last {{< var c15.scored >}} predictions, as the cache grows. The two lines hold the same number of rows. They differ only in whether {{< var c15.first >}} of those rows are the opening tokens of the text. Measured on the {{< var spark.name >}}.
+:::
+
+| Rows in the cache | Share of the text | Window alone: agreement | perplexity | First {{< var c15.first >}} kept: agreement | perplexity |
+|---:|---:|---:|---:|---:|---:|
+| 16 | {{< var c15.win.w16.kept >}}% | {{< var c15.win.w16.a >}}% | {{< var c15.win.w16.p >}} | {{< var c15.win.w16.fa >}}% | {{< var c15.win.w16.fp >}} |
+| 64 | {{< var c15.win.w64.kept >}}% | {{< var c15.win.w64.a >}}% | {{< var c15.win.w64.p >}} | {{< var c15.win.w64.fa >}}% | {{< var c15.win.w64.fp >}} |
+| 256 | {{< var c15.win.w256.kept >}}% | {{< var c15.win.w256.a >}}% | {{< var c15.win.w256.p >}} | {{< var c15.win.w256.fa >}}% | {{< var c15.win.w256.fp >}} |
+| 1,024 | {{< var c15.win.w1024.kept >}}% | {{< var c15.win.w1024.a >}}% | {{< var c15.win.w1024.p >}} | {{< var c15.win.w1024.fa >}}% | {{< var c15.win.w1024.fp >}} |
+| full cache | 100% | 100% | {{< var c15.full_ppl >}} | 100% | {{< var c15.full_ppl >}} |
+
+The difference is out of all proportion to its cost. At 1,024 rows, giving up {{< var c15.first >}} recent tokens to keep the first {{< var c15.first >}} lifts agreement from {{< var c15.win.w1024.a >}}% to {{< var c15.win.w1024.fa >}}% and brings perplexity from {{< var c15.win.w1024.p >}} down to {{< var c15.win.w1024.fp >}}, close to the full cache's {{< var c15.full_ppl >}}. At every size in the sweep, the window that keeps the opening tokens is the better model by a wide margin. One column of perplexities belongs to a model that has lost some context. The other belongs to a model that is broken.
+
+The opening tokens of this document are its title. They hold no fact that the last paragraphs depend on. So why does the model fall apart without them?
+
+The answer lies in a property of attention that is easy to read past. In @sec-kv, each row of attention weights came out of a softmax, so the weights of a token always add up to 1. A token cannot decline to look. It must spend its whole budget of attention somewhere, on every head of every layer, even on a head that has nothing useful to find at this point in the text. A trained model needs a place to put that unwanted attention where it does no harm, and the place it settles on during training is the start of the sequence. The first token is the only one that every later token has always been able to see, wherever it stands, so it is the one place that can be relied on. The model learns to treat it as a kind of drain: attention parked there adds almost nothing to the result. Such a token is often called an **attention sink**.
+
+This is measurable. The fourth script of the chapter records where the model looks while it reads the document with a full cache. For every layer it reports the share of all attention that lands on the single first token.
+
+{{< include _generated/out_c15_sink.html >}}
+
+The text is {{< var c15.tokens >}} tokens long, so a token that received its fair share would get well under a tenth of one percent. The first few layers ignore it. After that every layer sends it a large share, and averaged over all the layers the first token receives {{< var c15.sink.mean >}}% of all the attention there is. In layer {{< var c15.sink.max_layer >}} it receives {{< var c15.sink.max >}}%. Now the collapse makes sense. A sliding window deletes the row that the model sends {{< var c15.sink.mean >}}% of its attention to. That attention does not vanish, because the weights must still add up to 1. It is forced onto ordinary tokens, whose values were never meant to be blended in at that strength, and every layer passes the disturbance on to the one above.
+
+How many opening tokens does it take? The second half of the script's output answers that for a cache of {{< var c15.open.window >}} rows.
+
+{{< include _generated/out_c15_openings.html >}}
+
+The step from none to one is where almost everything happens: agreement goes from {{< var c15.open.f0.a >}}% to {{< var c15.open.f1.a >}}%. Keeping more of the opening changes little after that. It is the first row that matters, not the title.
+
+The practical lesson reaches beyond this chapter. A serving system that trims long conversations to fit a memory limit, by any rule, must never trim the very start.
+
+## Keep what gets looked at
+
+Keeping the opening rescues the sliding window, but the rule is still blind. It keeps a row because of *where* the token is, at the very start or near the end, and never because of what the token is. A name that was introduced three paragraphs ago and is about to be needed again gets the same treatment as a comma.
+
+The model, though, tells us at every step which rows it uses. The attention weights of a decode step are one number for every stored row, saying how much of the new token's attention the row received. Rows that keep receiving attention are the ones the model leans on. Rows that receive almost none are the ones it would not miss.
+
+That suggests a rule. Keep a running total for every stored row: each time a token is decoded, add the attention the row just received, summed over the heads. The rows with the largest totals are sometimes called **heavy hitters**. When the cache is full, drop the row with the smallest total.
+
+One correction is needed before this works. A row that was stored a moment ago has a total near zero, not because it is useless but because no later token has had the chance to look at it. Judged on its total it would be dropped at once, and the model would lose the most recent thing it read. So the cache is split in two. Half of it is a plain sliding window over the newest tokens, which are never dropped. The other half holds the heavy hitters among everything older.
+
+Seen this way, all three rules of this chapter are one mechanism with a different ranking. Give every stored row a priority. When the cache is full, the row with the lowest priority goes.
+
+{{< include _generated/code_c15_priorities.html >}}
+
+For the sliding window, the priority of a row is its position in the text, so the oldest row is always the lowest. Keeping the opening tokens means giving them a priority of infinity. For heavy hitters, the priority is the row's running total, with infinity for the newest rows. Dropping the lowest takes two small functions, one to choose and one to delete:
+
+{{< include _generated/code_c15_all_but_lowest.html >}}
+
+{{< include _generated/code_c15_keep_rows.html >}}
+
+`keep_rows` is the slice of the first script made general: it keeps any set of rows, and a different set for each sequence in a batch, which lets the script below run all three rules at once.
+
+The animation shows the three rules working on the same fourteen tokens with a cache of six rows. It is a cartoon with made-up attention, in which the first token and one other are looked at heavily by everything that follows. Watch what each rule still holds at the end.
+
+::: {#fig-c15-cache}
+{{< include _generated/anim_c15_cache.html >}}
+
+A cache of six rows under three rules. The window forgets everything old. The second rule holds on to the opening. The third holds on to whatever later tokens keep looking at, wherever it is.
+:::
+
+On the real model one more thing matters for the third rule. The cache is not one object. Each layer has its own $K$ and $V$, and each layer runs its own attention with its own weights. So each layer keeps its own running totals and makes its own decision about which row to drop. With the first two rules every layer ends up holding the same tokens. With heavy hitters, layer 3 and layer 20 can remember different parts of the text, each keeping what it has been using.
+
+@fig-c15-loop shows one decode step of the script with its code.
+
+::: {#fig-c15-loop .column-page-right}
+{{< include _generated/panel_c15_loop.html >}}
+
+One step with a cache that is already full. A row is dropped to make room, the token is decoded, and the attention it paid is added to the totals.
+:::
+
+1. **Rank the stored rows.** For each layer and each rule, one priority per row. The three rules are three copies of the text in one batch, so `priority` has one line per rule.
+2. **Drop the lowest.** One row leaves $K$ and $V$ in that layer. The lists that record each row's position and running total lose the same entry, so they stay lined up with the rows.
+3. **Decode one token.** The token is told its true position, and the model is asked to hand back its attention weights.
+4. **Update the totals.** The new token's weights, summed over heads, are added to the totals of the rows it looked at. Its own row joins the lists.
+
+The script runs this loop over the document for three cache sizes and scores the same last {{< var c15.scored >}} predictions as before.
+
+{{< include _generated/out_c15_rules.html >}}
+
+::: {#fig-c15-rules}
+{{< include _generated/fig_c15_rules.html >}}
+
+Agreement with the full cache on the last {{< var c15.scored >}} predictions. Each group of bars is one cache size, and within a group the three rules hold exactly the same number of rows.
+:::
+
+Before comparing the rules, compare the first two lines of each block with the earlier sweep. This script deletes rows for real, one token at a time. The earlier one used a table and a single pass. For the window they report {{< var c15.rules.b256.window.a >}}% and {{< var c15.win.w256.a >}}% at 256 rows, and for the window with the opening kept {{< var c15.rules.b256.first.a >}}% and {{< var c15.win.w256.fa >}}%. Two quite different pieces of code arrive at the same place on the real model. Where the printed numbers differ in a decimal, that is rounding: the two scripts use different attention routines on 16-bit values.
+
+Now the rules. The bare window is far behind at every size, for the reason already found. The interesting comparison is between the two rules that both keep the opening.
+
+| Rows per layer | Cache | Window: agreement, perplexity | Opening + window | Heavy hitters + recent |
+|---:|---:|---:|---:|---:|
+| 64 | {{< var c15.rules.b64.mb >}} MB | {{< var c15.rules.b64.window.a >}}%, {{< var c15.rules.b64.window.p >}} | {{< var c15.rules.b64.first.a >}}%, {{< var c15.rules.b64.first.p >}} | {{< var c15.rules.b64.heavy.a >}}%, {{< var c15.rules.b64.heavy.p >}} |
+| 128 | {{< var c15.rules.b128.mb >}} MB | {{< var c15.rules.b128.window.a >}}%, {{< var c15.rules.b128.window.p >}} | {{< var c15.rules.b128.first.a >}}%, {{< var c15.rules.b128.first.p >}} | {{< var c15.rules.b128.heavy.a >}}%, {{< var c15.rules.b128.heavy.p >}} |
+| 256 | {{< var c15.rules.b256.mb >}} MB | {{< var c15.rules.b256.window.a >}}%, {{< var c15.rules.b256.window.p >}} | {{< var c15.rules.b256.first.a >}}%, {{< var c15.rules.b256.first.p >}} | {{< var c15.rules.b256.heavy.a >}}%, {{< var c15.rules.b256.heavy.p >}} |
+| full cache | | 100%, {{< var c15.full_ppl >}} | 100%, {{< var c15.full_ppl >}} | 100%, {{< var c15.full_ppl >}} |
+
+Nobody told the heavy hitter rule about the opening tokens. It found them on its own, because the first token collects more attention than any other row and so is the last one it would ever drop. That alone puts it level with the hand-written rule. On agreement the two stay within a few points of each other at every size. The clearer difference is in perplexity, most plainly at the largest cache: {{< var c15.rules.b256.heavy.p >}} for heavy hitters against {{< var c15.rules.b256.first.p >}} for the opening plus a window, with the full cache at {{< var c15.full_ppl >}}. The rows chosen by attention do not often change the model's first choice, but they make it surer of the right one.
+
+It is worth being plain about the size of this result. Heavy hitters is the better rule here, and not by much. And no rule comes close to the full cache when only a small part of the rows is kept. With 256 rows, a sixth of this text, the best rule still disagrees with the full cache on about a third of the next tokens. Some of those disagreements are harmless, two words where either would do, but a cache this small is a weaker reader of the document.
+
+What did the rule hold on to? The last lines of the output list the old tokens that a middle layer still held at the end, with the smallest cache. @fig-c15-kept shows where in the text those rows come from, for three layers.
+
+::: {#fig-c15-kept}
+{{< include _generated/fig_c15_kept.html >}}
+
+Where the rows held at the end come from, with {{< var c15.rules.smallest >}} rows per layer. Every black mark is one row. The window holds one solid block at the right. Under the heavy hitter rule each layer holds the same block of recent rows plus its own scattering of old ones.
+:::
+
+Two things stand out. The layers do differ, as promised: the marks of one layer are not the marks of another. And the old rows are bunched towards the start of the text, far more than the story's content would justify. Among the tokens listed are names and nouns one would hope for, but also full stops and several words from the opening paragraph that never matter again. This is a weakness of a *running total*. A row that has been in the cache since the beginning has had hundreds of chances to collect a little attention, and a row stored recently has had few, so the total rewards age as well as usefulness. Dividing the total by the time a row has been present, or letting old contributions fade, are the usual remedies. They are explained here, not measured.
+
+The rule has a second cost that these measurements hide. It needs the attention weights, and the fast attention routines that serving systems use do not hand them back. The script had to load the model with a plainer routine to get them. A real system would have to add the bookkeeping to its fast path and pay for it on every step. That overhead is not measured in this chapter.
+
+## Not every layer is alike
+
+Since each layer manages its own rows, nothing forces all layers to hold the same number of them. Is there a reason to treat them differently?
+
+There might be, if layers use their context differently. One way to put a number on that: for a token late in the text, sort the rows by the attention they receive and count how many are needed to cover 90% of the total. A small count means the token concentrates on a handful of rows. A large one means its attention is spread wide, and a small cache will cut into it.
+
+{{< include _generated/code_c15_need.html >}}
+
+{{< include _generated/out_c15_need.html >}}
+
+::: {#fig-c15-need}
+{{< include _generated/fig_c15_need.html >}}
+
+Rows needed to cover 90% of a token's attention, averaged over heads and over the last {{< var c15.scored >}} tokens of the text. The marigold bar is the layer with the widest spread.
+:::
+
+The layers are far from alike. In layer {{< var c15.layers.max_layer >}} a token needs about {{< var c15.layers.max >}} rows to cover 90% of its attention. In layer {{< var c15.layers.min_layer >}} it needs about {{< var c15.layers.min >}}, some {{< var c15.layers.spread >}} times fewer. Remember what the text looks like from inside: {{< var c15.tokens >}} tokens are available, and no layer spreads 90% of its attention over more than {{< var c15.layers.share_max >}}% of them. That is the case for forgetting in one number. Most rows receive almost nothing.
+
+So here is a natural plan: spend the same total memory, but give each layer rows in proportion to its need. Layers that spread wide get more, layers that concentrate get fewer. The script compares three ways of handing out the same number of rows, {{< var c15.layers.budget >}} per layer on average: the same for every layer, in proportion to need, and, as a control, the same uneven budgets handed to the *wrong* layers, the most rows to the layers that need the fewest.
+
+{{< include _generated/out_c15_plans.html >}}
+
+| Plan | Rows, smallest and largest layer | Cache | Agreement | Perplexity |
+|---|---:|---:|---:|---:|
+| Same for every layer | {{< var c15.layers.same.least >}} and {{< var c15.layers.same.most >}} | {{< var c15.layers.same.mb >}} MB | {{< var c15.layers.same.a >}}% | {{< var c15.layers.same.p >}} |
+| By need | {{< var c15.layers.need.least >}} and {{< var c15.layers.need.most >}} | {{< var c15.layers.need.mb >}} MB | {{< var c15.layers.need.a >}}% | {{< var c15.layers.need.p >}} |
+| Against need | {{< var c15.layers.against.least >}} and {{< var c15.layers.against.most >}} | {{< var c15.layers.against.mb >}} MB | {{< var c15.layers.against.a >}}% | {{< var c15.layers.against.p >}} |
+
+The honest reading of this table is that the plan did not matter. The three rows are within a point or two of agreement of one another, and a point is five tokens out of {{< var c15.scored >}}. On the {{< var a100.name >}} the same three plans score {{< var c15.a100.layers.same >}}%, {{< var c15.a100.layers.need >}}% and {{< var c15.a100.layers.against >}}%, so the gaps between plans are about as large as the gap between two machines running the same plan. If dividing rows by need were capturing something large, the control, which does the opposite of what the measurement recommends, should have been clearly the worst of the three, in perplexity as well as agreement. It is not.
+
+It is one model, one document, one cache size and one statistic for "need", so this does not show that layers can never be treated differently. It shows that a plausible story about layers is not evidence, and that a control costs one more run.
+
+## What it saves, what it costs
+
+Now the saving itself, as the conversation grows. The last script fills the cache with contexts of increasing length and holds it two ways: every row, or only the newest {{< var c15.cost.budget >}} rows. For each it reports the bytes held and the time of one decode step.
+
+{{< include _generated/out_c15_cost.html >}}
+
+::: {#fig-c15-cost}
+{{< include _generated/fig_c15_cost.html >}}
+
+Cache memory for one conversation as it grows. The full cache follows the formula of @sec-kv. The capped cache stops growing when it is full. Measured on the {{< var spark.name >}}.
+:::
+
+The memory side holds no surprise, and the script checks it against the formula to the byte. A row costs {{< var c15.cost.row_kb >}} KB for this model. The full cache grows by that much for every token, without end. The capped cache reaches {{< var c15.cost.c16384.cap_mb >}} MB and stays there. At 16,384 tokens the full cache is {{< var c15.cost.c16384.full_mb >}} MB, {{< var c15.cost.c16384.saving >}} times more, and the ratio keeps growing with the conversation, because one side of it is fixed.
+
+This changes the sum of @sec-kv for how many conversations fit on a GPU. With full caches the answer depends on how long conversations get, and a few very long ones can crowd out everyone else. With a cap every conversation costs at most the same fixed amount, and the number that fit is known in advance.
+
+The time per token deserves a closer look, because a decode step reads every stored row of $K$ and $V$ in every layer. The bytes held are also the bytes read on every step.
+
+| Context | Spark, every row | Spark, capped | A100, every row | A100, capped |
+|---:|---:|---:|---:|---:|
+| 1,024 | {{< var c15.cost.c1024.full_ms >}} ms | {{< var c15.cost.c1024.cap_ms >}} ms | {{< var c15.a100.cost.c1024.full_ms >}} ms | {{< var c15.a100.cost.c1024.cap_ms >}} ms |
+| 4,096 | {{< var c15.cost.c4096.full_ms >}} ms | {{< var c15.cost.c4096.cap_ms >}} ms | {{< var c15.a100.cost.c4096.full_ms >}} ms | {{< var c15.a100.cost.c4096.cap_ms >}} ms |
+| 16,384 | {{< var c15.cost.c16384.full_ms >}} ms | {{< var c15.cost.c16384.cap_ms >}} ms | {{< var c15.a100.cost.c16384.full_ms >}} ms | {{< var c15.a100.cost.c16384.cap_ms >}} ms |
+
+On the {{< var spark.name >}} a decode step over a full cache of 16,384 rows takes {{< var c15.cost.c16384.full_ms >}} ms. With the cap it takes {{< var c15.cost.c16384.cap_ms >}} ms, the same as a step at 1,024 tokens, which makes it {{< var c15.cost.c16384.faster >}} times faster. The flat decode line of @sec-kv was never quite flat: each step compares the new query with every stored key and blends every stored value, and at sixteen thousand rows that reading has grown to a real share of the pass. The {{< var a100.name >}} tells the other half of the story. There a step over the full 16,384 rows takes {{< var c15.a100.cost.c16384.full_ms >}} ms and a capped one {{< var c15.a100.cost.c16384.cap_ms >}} ms. That GPU reads the whole cache so quickly that the step is still set by its fixed costs, the same effect that hid the benefit of the cache itself at short contexts in @sec-kv. The memory comes back on both machines. The time comes back only where reading the cache had become a real share of the step.
+
+Against these savings stand three costs.
+
+The first is the one this chapter has been measuring: the answer changes, and it changes silently. Nothing fails. The model keeps producing fluent text from a thinner memory of the conversation, and the user has no way to know that the instruction they gave at the start is no longer in view.
+
+The second is that forgetting cannot be undone cheaply. A dropped row is not stored anywhere. If the conversation turns back to something that was forgotten, the only way to get its row again is to run the original text through the model once more.
+
+The third is bookkeeping. Positions must be tracked by hand, as the first script showed. A score-based rule needs the attention weights and a running total for every row in every layer. And rows dropped from the middle of a cache leave holes. A system that stores the cache in fixed blocks, as in the chapter on paged blocks, gets a block back only when every row in it is gone, so scattered forgetting frees less memory than the row count suggests. A sliding window frees rows in the order they were written and does not have this problem. The effect on blocks is explained here and not measured.
+
+One last point puts the chapter in perspective. Everything here was done to a model trained with the full view of its context, with rows taken away after the fact. Some models are instead *trained* with a window in some or all of their layers, so that each token only ever looks a fixed distance back. Such a model loses nothing when its cache is capped at that window, because it was never looking further. That is decided at training time. It is described here and not measured, since the model used in this book was not trained that way.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="After dropping rows, why must the new token be told its position?"}
+The model takes the number of rows in the cache as the position of the next token. That was true while nothing was dropped. Afterwards the cache is shorter than the text, so the new token would be placed far too early, among stored rows that still carry their true, later positions. In the measurement, agreement with the full cache fell to almost nothing.
+:::
+
+::: {.callout-note collapse="true" title="A sliding window keeps two thirds of a text and the model still falls apart. What was lost?"}
+The first token. The model sends a large share of its attention there whenever a head has nothing useful to look at. Remove that row and the attention is forced onto ordinary tokens, in every layer. Keeping the first few rows and sliding the rest repairs most of the damage for the same memory.
+:::
+
+::: {.callout-note collapse="true" title="Why does the heavy hitter rule protect the newest rows?"}
+A row's score is the attention it has received from later tokens. A row that was just stored has had no later tokens yet, so its score is near zero and it would be the first to go. Protecting the newest rows gives them time to be looked at.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: a cache capped at 1,024 rows makes each decode step take the same time as a full cache of 1,024 rows, so a capped model is exactly a model with a short conversation."}
+The time and the memory match, but the model is not the same. A short conversation contains everything that was said. A capped cache holds a selection from a long one, and the tokens it holds were themselves computed while looking at rows that have since been dropped. Its predictions differ from the full cache's, which is what the agreement numbers measure.
+:::
+
+## What to remember
+
+- The number of tokens kept is the one factor of the cache formula that grows while the model runs. Dropping rows is the only way to stop it, and it is lossy: the answer can change.
+- Dropping rows is a slice of $K$ and $V$ in every layer. The new token must then be told its true position, or the output is noise.
+- A plain sliding window breaks this model even when it keeps most of the text, because it deletes the first token, where much of the attention is parked. Keep the opening rows.
+- Ranking rows by the attention they have received finds the opening by itself and gives lower perplexity than a window of the same size. The gain is modest, and the rule needs attention weights that fast attention routines do not return.
+- Layers concentrate their attention very differently, yet giving them different numbers of rows made no measurable difference here. Check a plausible idea with a control.
+- A capped cache costs the same memory however long the conversation gets. Measure what it does to the output before relying on it.
