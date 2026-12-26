@@ -1,0 +1,334 @@
+# An engine, end to end {#sec-engine}
+
+::: lede
+Every earlier chapter took one idea out of a serving system and studied it alone: a cache, a batch, a block of memory, a schedule. This chapter puts them back together. It builds one small engine that contains all of them, then switches them on one at a time against the same traffic, so that each idea can be seen for what it adds to the others.
+:::
+
+## Pieces that have never met
+
+Think about how the ideas of this book have been tested so far. The KV cache of @sec-kv was measured on a single sequence with nobody else on the machine. The chapter on batching ran many sequences together, and gave each of them all the cache memory it asked for. The chapter on cache memory handed that memory out in blocks, to sequences that were not being scheduled by anything. The chapter on scheduling decided which tokens go into each pass, over a cache that was one fixed slot per conversation.
+
+Each of those was the right experiment for its idea. But a server does not get to run one idea at a time. From the moment a request arrives, the queue, the scheduler, the memory allocator, the model, the choice of the next token and the connection back to the user are all at work on it, in the same loop, many times a second. And the pieces lean on each other. A scheduler can only admit a request if the allocator has memory for it. An allocator that wastes memory starves the batch. A batch that carries one long prompt freezes every stream. None of that shows while the pieces are apart.
+
+So this chapter has two halves. The first builds a complete engine in one file of about two hundred lines, written afresh so that all of it can be read in one sitting. The second replays one recorded stream of requests against that engine six times. The first time everything is switched off, and the engine is the naive loop of @sec-kv. Each later run switches on one more technique. After each run we read the same numbers: tokens per second for the operator, and for the users the time to first token (TTFT), the time per output token (TPOT), and how many of them were served well enough to count.
+
+## The six parts
+
+A serving engine, however large, has the same six parts. It helps to name them before reading any code.
+
+| Part | Its job | Where the book studied it |
+|---|---|---|
+| Queue | hold requests that have arrived and not yet started | the chapter on measuring inference |
+| Scheduler | decide who starts, and which tokens go into the next step | the chapters on batching and scheduling |
+| Block pool | hand out and take back cache memory | the chapter on cache memory |
+| Model runner | push the chosen tokens through the layers, using the cache | @sec-kv |
+| Sampler | turn a row of scores into one token | the chapter on choosing the next token |
+| Streamer | give each new token to the user who is waiting for it | @sec-intro |
+
+A request travels through them in that order, and then goes round the middle four once for every token of its answer. The engine in this chapter is a single class in one file, `engine.py`, with a `step` method that calls the parts in turn. Nothing in it is imported from an earlier chapter, and every listing below is cut from it.
+
+## A request and its four states
+
+Start with the thing the engine exists to move around. A request is a small record.
+
+{{< include _generated/code_c18_request.html >}}
+
+Two fields carry most of the design. `ids` holds the prompt, and every token the model writes is added to its end, so it is always the whole sequence so far. `cached` counts how many of those tokens already have their keys and values in the cache. A request's progress is the gap between the two. One with a 300-token prompt and a `cached` of 0 has all of its reading still to do. One whose `cached` is one short of the length of `ids` has a single token waiting, the one it wrote last, and is in the middle of its answer.
+
+That gap also gives the request its **state**.
+
+::: {#fig-c18-states}
+{{< include _generated/fig_c18_states.html >}}
+
+The life of a request. It only ever moves to the right.
+:::
+
+A request is **waiting** from the moment it arrives until the scheduler lets it in. It holds no memory and costs the GPU nothing. Once admitted it is in **prefill**: it owns cache blocks, and its prompt is being read, in one step or over several. The step that reads the last of the prompt also produces the first token of the answer, and from then on the request is in **decode**, with one token of work in every step. When it has written its last token, or a token that means "stop", it is **done** and its blocks go back to the pool.
+
+The two numbers users feel are both readings of this picture. TTFT is the time spent in the first two states, waiting and prefill. TPOT is the pace of the third.
+
+## One step of the engine
+
+One call to `step` moves every request that can move.
+
+::: {#fig-c18-step .column-page-right}
+{{< include _generated/panel_c18_step.html >}}
+
+One step. The five blocks on the left are five groups of lines on the right.
+:::
+
+1. **Admit.** Requests that have arrived move from the queue into the list of those in progress, as long as there is room and memory for them.
+2. **Plan.** The scheduler picks the tokens of this step. Every request in decode gets its one token. Requests in prefill share whatever room is left.
+3. **Run the model.** All the writers go through the model together as one batch. Then each piece of a prompt goes through. This is where the time goes.
+4. **Sample.** Each row of scores that came back becomes one token.
+5. **Stream and free.** The token is added to the request, stamped with the time, and handed to the user. A request that has finished leaves and returns its blocks.
+
+Two details of this method matter for everything measured later.
+
+The first is the clock. The engine does not read the time of day. It keeps its own `now`, and after each step it adds what the planning, the model calls and the sampling of that step really took, waiting for the GPU before each reading. When there is nothing to do, `now` jumps to the next arrival, so a replay of thirty seconds of traffic does not spend its idle moments sleeping.
+
+The second is the `use_cache` test. When it is off, every request is marked, on every step, as if none of it had been read. The scheduler then sees a "prompt" that is the whole sequence so far and sends all of it through the model to get one token. That is the wasteful loop that opened @sec-kv, obtained here by forgetting on purpose, and it is the bottom rung of the ladder.
+
+## The scheduler: who starts, and what goes in
+
+The scheduler is two short methods. The first decides who starts.
+
+{{< include _generated/code_c18_admit.html >}}
+
+A request is admitted when three things hold: it has arrived, fewer than `max_running` requests are in progress, and the pool has enough free blocks for everything the request will ever store, its prompt and the longest answer it asked for. The last condition is a deliberate simplification. Reserving the whole need at the door means a request that has started can always finish. An engine that hands out blocks only as the answer grows fits more requests in, and must be ready to push one out when memory runs short. That trade belongs to the chapter on a cache that does not fit, and it is not measured here.
+
+The `return` in the middle is a policy too: first come, first served. If the request at the head of the queue does not fit, nobody behind it is tried, even if a smaller one would fit. That is fair, and sometimes wasteful.
+
+The line at the top is the difference between two kinds of batching. With `continuous` off, the door opens only when nobody is in progress: a group enters together and the next group waits until the last of them has finished. That is static batching. With it on, a place freed by one request is taken by another within one step.
+
+The second method decides what goes through the model.
+
+{{< include _generated/code_c18_plan.html >}}
+
+Writers come first and each takes one token of the step's `token_budget`. What is left is `room`, and requests in prefill take from it in the order they were admitted, each as much as it still needs or as much as is left. With no budget, `room` is infinite and every prompt goes in whole. With a budget of 512 and six writers, a newcomer with a 3,000-token prompt gets 506 tokens of it read in this step and the rest over the following ones. That is chunked prefill, and it is one subtraction: the chunk size is whatever the budget leaves once the writers are served.
+
+## The block pool: places, not slots
+
+The cache needs memory for the keys and values of every token of every request in progress, in every layer. The pool is how that memory is shared out. In this engine it is one long strip of **places** per layer, each place holding the key and the value of one token, with the strip cut into **blocks** of equal size.
+
+::: {#fig-c18-places}
+{{< include _generated/fig_c18_places.html >}}
+
+A pool of 8 blocks of 4 places. This request was given blocks 5 and 2, in that order. Its sixth token, token 5, lives in the second place of block 2.
+:::
+
+A request that is admitted receives a list of block numbers, its **block table**. The blocks need not be neighbours or in order: they are whatever was free. To find where token number `i` of the request lives, divide: `i // block` says which entry of the table, and `i % block` says how far into that block. In the figure, token 5 with blocks of 4 is entry 1 of the table, which is block 2, at offset 1, so place `2 * 4 + 1 = 9`.
+
+The engine does that division once, at admission, for every token the request could ever hold, and keeps the answer as the tensor `addr`. From then on, the cache of a request is the places `addr[0]` to `addr[cached - 1]`.
+
+One number, `block`, turns this pool into either of the two designs the book has met. Make a block as long as the longest sequence the server accepts, and every request needs exactly one block: that is a **slot cache**, where each request reserves room for the worst case and uses, usually, a small part of it. Make a block 16 tokens, and a request reserves what it will use, rounded up to the next 16: that is a **paged cache**. The memory is the same strip in both cases. What changes is how much of it a short request locks away from everybody else.
+
+## The model runner
+
+What remains is to push tokens through the model. This is the longest method in the file, because it is where the cache is read and written.
+
+::: {#fig-c18-forward .column-page-right}
+{{< include _generated/panel_c18_forward.html >}}
+
+The model runner: the next `n` tokens of each of [B]{.dB} requests, in one batch.
+:::
+
+1. **Gather the new tokens.** The next `n` tokens of each request, starting at its `cached`, are stacked into a rectangle of shape ([B]{.dB}, `n`), together with the position of each one in its own sequence.
+2. **Look up places.** `write` holds the places where the new keys and values will be stored. `read` holds the places of every token these rows may look at, the earlier ones and the new ones, for all the rows laid end to end in one list. Two more lists of the same length say whose token sits at each of those places, `owner`, and at which position of its sequence, `where`.
+3. **Project and store.** Inside each layer the new tokens are turned into queries, keys and values, exactly as in @sec-kv, and the keys and values are written to their places with a single indexed assignment.
+4. **Read and attend.** `K[:, read]` pulls the keys out of the strip, wherever the blocks happen to be, into one run. Every query of the batch is compared with every key in that run, and the mask keeps only what a token is allowed to see: keys of its own request, `mine`, at positions up to its own.
+5. **Scores for the next token.** Only the last new token of each row is turned into scores over the vocabulary, because that is the only one whose prediction is needed.
+
+Three things in this method deserve a comment.
+
+The same function serves prefill and decode. A decode step is the call with `n = 1` and many rows. A piece of a prompt is the call with one row and a large `n`, and each piece is a call of its own. The engine in the chapter on scheduling puts every token of a step into a single call and saves the fixed cost of the extra ones.
+
+There is no padding. The chapter on batching stacked the caches of a batch into a rectangle as wide as its longest sequence, and paid for the empty cells. Here the keys of a batch are one run, exactly as long as the tokens in it, and the mask says whose is whose. The price is that a query is scored against the keys of other requests too, only for the mask to discard the result. For a batch of writers that is little arithmetic. For a long prompt piece it would not be, which is one more reason each piece goes in alone.
+
+And the line `K[:, read]` copies. Every step, the keys and values of every token of every sequence in the batch are gathered out of the strip into a fresh tensor, so that an ordinary attention function can be given an ordinary tensor. That copy is the price of paging in plain PyTorch, and it is part of every time measured in this chapter. An attention kernel written for the purpose reads the blocks where they lie, as the chapter on attention kernels showed.
+
+## The sampler and the streamer
+
+The last two parts are the smallest. The sampler receives one row of scores per request and returns one token for each.
+
+{{< include _generated/code_c18_sample.html >}}
+
+At temperature 0 it takes the likeliest token, which is what every run in this chapter uses, so that two runs can be compared token for token. Otherwise it draws at random from the smallest set of likely tokens whose probabilities add up to `top_p`.
+
+The streamer is one line of `step`: if the request carries a function `on_token`, the engine calls it with each new token. What that function does is up to whoever made the request. In a server it would write a piece of text to an open connection. In the first script of the chapter it prints.
+
+That script is the engine's first run. Three people ask a question a twentieth of a second apart, and one engine answers all three.
+
+{{< include _generated/out_c18_hello.html >}}
+
+The script prints the first five pieces of each answer as they stream, then the answers in full. Read the left column as a clock. The lines of the three users are shuffled together, each step giving one token to everyone who is writing. On the GPU there was one batch, and it took {{< var c18.spark.hello.steps >}} steps to write all {{< var c18.spark.hello.tokens >}} tokens of the three answers.
+
+## Watching the states change
+
+Before any traffic, watch the engine handle four requests slowly enough to follow each one. The next script gives it a cramped pool of {{< var c18.sbs.blocks >}} blocks of {{< var c18.sbs.block >}} tokens and a budget of {{< var c18.sbs.budget >}} tokens a step, sends four requests at the same instant, and prints one line per step.
+
+{{< include _generated/out_c18_sbs.html >}}
+
+::: {#fig-c18-steps}
+{{< include _generated/anim_c18_steps.html >}}
+
+The same run, drawn. Prompts are to scale. Follow one request across the frames, then follow the block pool.
+:::
+
+Every rule of the last few sections is in these six steps. In step 1 three requests are admitted and take nine of the ten blocks. D needs two and one is free, so D waits. Nobody is writing yet, so the whole budget goes to prompts: all of A's and the first part of B's. From step 2 A is writing, its token comes out of the budget first, and B's long prompt is read in pieces while A's answer keeps flowing. C holds its blocks for two steps before a single token of it is read, because the budget was spent before its turn came. When A finishes, its two blocks return to the pool, and at the next step D is admitted into exactly those two.
+
+## The ladder
+
+The workload is {{< var c18.spark.lad.requests >}} requests arriving at random moments, {{< var c18.spark.lad.rate >}} per second on average, so that the last one arrives about {{< var c18.spark.lad.span_s >}} seconds after the first. Most have a prompt of 32 to 384 tokens. {{< var c18.spark.lad.long >}} of them have a long one, 1,024 to 2,048 tokens. Each asks for an answer of 16 to 48 tokens. In all there are {{< var c18.spark.lad.prompt_tokens >}} prompt tokens to read and {{< var c18.spark.lad.output_tokens >}} tokens to write. The workload comes from a fixed seed, so every run faces the same requests at the same moments.
+
+Every run also gets the same cache memory: {{< var c18.spark.lad.places >}} places, which for `{{< var model >}}` is about {{< var c18.spark.lad.cache_gb >}} GB. And every run is held to the same promise. A request counts as **good** if its first token came within {{< var c18.spark.lad.slo_ttft_s >}} seconds of its arrival and the rest of its answer came at {{< var c18.spark.lad.slo_tpot >}} ms per token or better. The number of good requests per second is the **goodput**, the measure from the chapter on measuring inference that refuses to count work nobody was happy with.
+
+The six rungs are six sets of settings for the same class.
+
+{{< include _generated/code_c18_rungs.html >}}
+
+Each line differs from the one before in a single respect. The naive loop has no cache and serves one request at a time. The second rung turns the cache on. The third lets as many requests in as the memory holds, but only as a group. The fourth opens the door after every step. The fifth sets a token budget. All of these use the slot cache: blocks of {{< var c18.spark.lad.max_len >}} tokens, which makes {{< var c18.spark.lad.slots >}} slots. The sixth cuts the same memory into blocks of 16.
+
+{{< include _generated/out_c18_ladder.html >}}
+
+::: {#fig-c18-ladder}
+{{< include _generated/fig_c18_ladder.html >}}
+
+The ladder on the {{< var spark.name >}}. Each row has one more technique switched on than the row above it.
+:::
+
+Take the rungs one at a time, and ask of each what it fixed and what it left for the rung after it.
+
+**The naive loop** wrote {{< var c18.spark.lad.naive.tps >}} tokens per second. The requests had all arrived within {{< var c18.spark.lad.span_s >}} seconds, and it took {{< var c18.spark.lad.naive.seconds >}} seconds to answer them. Its TPOT of {{< var c18.spark.lad.naive.tpot >}} ms is the average price of pushing a whole sequence through the model for every token. The damage to TTFT is of another order: a mean of {{< var c18.spark.lad.naive.ttft >}}. Nearly all of that is time spent in the queue, behind everybody who arrived earlier. The only requests that count as good are the handful at the very front.
+
+**The KV cache** cut TPOT to {{< var c18.spark.lad.cache.tpot >}} ms and raised throughput {{< var c18.spark.lad.cache_over_naive >}} times. The gain is modest because most of these prompts are short, and a short sequence costs little to push through again, which is what the first rows of the table in @sec-kv showed. Each request is now cheap. But there is still one request in progress at a time, and the mean TTFT is still {{< var c18.spark.lad.cache.ttft >}}. The cache shortened every turn at the counter. It did nothing about there being a single counter.
+
+**Static batching** is the largest single step in throughput, from {{< var c18.spark.lad.cache.tps >}} to {{< var c18.spark.lad.static.tps >}} tokens per second, and the reason is in the TPOT column: {{< var c18.spark.lad.static.tpot >}} ms with up to {{< var c18.spark.lad.slots >}} requests writing together, against {{< var c18.spark.lad.cache.tpot >}} ms with one. A step costs almost the same whether it carries one token or eight, so seven of the eight ride nearly free. TTFT falls from tens of seconds to {{< var c18.spark.lad.static.ttft >}} on average. What is left is the door. A request that arrives just after a group has gone in waits until the slowest member of that group has finished, and in the meantime the slots of the quick members stand empty.
+
+**Continuous batching** opens the door after every step, and the mean TTFT falls again, to {{< var c18.spark.lad.continuous.ttft >}}. {{< var c18.spark.lad.continuous.good >}}% of the requests are now good, where static batching managed {{< var c18.spark.lad.static.good >}}%. But look at the worst pause: {{< var c18.spark.lad.continuous.pause >}}, where the rung above had {{< var c18.spark.lad.static.pause >}}. Now that newcomers join while others are mid-answer, a long prompt read in one go holds up every writer for the length of that one step. Static batching never showed this, because it only read prompts when nobody was writing.
+
+**Chunked prefill** is aimed at exactly that pause, and brings it down to {{< var c18.spark.lad.chunked.pause >}}. @fig-c18-strip shows how.
+
+::: {#fig-c18-strip}
+{{< include _generated/fig_c18_strip.html >}}
+
+Three seconds of the two runs, around the longest step of the first. Each block is one step, as wide as the time it took. With a budget, the wide steps are gone and the prompt work is spread over many narrow ones.
+:::
+
+The price is in the other columns. The mean TTFT went from {{< var c18.spark.lad.continuous.ttft >}} to {{< var c18.spark.lad.chunked.ttft >}}, and the share of good requests from {{< var c18.spark.lad.continuous.good >}}% to {{< var c18.spark.lad.chunked.good >}}%. There are two reasons. A prompt read in pieces needs several steps before its first token can appear, where a prompt read whole needs one. And in this engine every piece is a call to the model of its own, and a call has a fixed cost of some tens of milliseconds whatever is in it, the cost that made a decode step take about as long for one sequence as for eight. A 2,000-token prompt read in four or five pieces pays that cost four or five times. While the engine is busy doing so, the requests at the door wait a little longer, and on this rung the door is where the trouble already was: with all {{< var c18.spark.lad.slots >}} slots taken and a queue outside, many requests were close to the {{< var c18.spark.lad.slo_ttft_s >}}-second limit, and a small delay pushed some of them over it.
+
+So chunked prefill buys something the promise did not ask for: nothing in it mentions pauses. Judged on goodput alone the rung is a step backwards here. Judged by a user watching an answer stop dead for {{< var c18.spark.lad.continuous.pause >}} it is an improvement. Which of the two matters is a decision about the product, and the engine cannot make it.
+
+**The paged cache** changes nothing about how a step runs. It changes how many requests are allowed into it. With one slot each, the memory held {{< var c18.spark.lad.slots >}} requests, however short. Cut into blocks of 16, the same memory held up to {{< var c18.spark.lad.paged.peak >}} of them in one step, because a request with a 200-token prompt now takes a little over 200 tokens of room and not {{< var c18.spark.lad.max_len >}}. The queue at the door all but disappears: the 95th percentile of TTFT falls from {{< var c18.spark.lad.chunked.ttft_p95 >}} to {{< var c18.spark.lad.paged.ttft_p95 >}}, and {{< var c18.spark.lad.paged.good >}}% of requests are good. Throughput rises to {{< var c18.spark.lad.paged.tps >}} tokens per second, {{< var c18.spark.lad.top_over_naive >}} times the naive loop. And TPOT goes up, from {{< var c18.spark.lad.chunked.tpot >}} ms to {{< var c18.spark.lad.paged.tpot >}} ms. More writers in a step make the step longer, for all of them. Memory has stopped being what limits the engine. The speed of the GPU has taken its place.
+
+Seen whole, the ladder has a shape worth remembering: no rung is a pure gain. The cache spends memory to save time. Continuous batching gets newcomers in sooner and exposes the writers to their prompts. Chunking protects the writers and delays the newcomers. Paging fills the steps and slows each one. An engine is the sum of these trades, which is why its settings cannot be chosen one at a time.
+
+### Did every rung write the same text?
+
+The last line of each block counts the answers that came out token for token the same as the naive loop's. In exact arithmetic it would be all {{< var c18.spark.lad.requests >}} on every rung: a cache stores results and a scheduler only decides when work is done, so neither can change what the model computes. The tests of this chapter confirm that for every rung, in 32-bit numbers. The real model runs in 16 bits, where a sum comes out very slightly differently depending on what else shares the batch. When two candidate tokens are nearly tied that can tip the choice, and from there the two answers differ. On the top rung {{< var c18.spark.lad.paged.same >}} of {{< var c18.spark.lad.requests >}} answers matched. The others are not errors. Each is what the model writes when a near tie falls the other way.
+
+### The same ladder on a larger GPU
+
+| Rung | Spark tok/s | Spark TTFT p95 | Spark TPOT | Spark good | A100 tok/s | A100 TTFT p95 | A100 TPOT | A100 good |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Naive loop | {{< var c18.spark.lad.naive.tps >}} | {{< var c18.spark.lad.naive.ttft_p95 >}} | {{< var c18.spark.lad.naive.tpot >}} ms | {{< var c18.spark.lad.naive.good >}}% | {{< var c18.a100.lad.naive.tps >}} | {{< var c18.a100.lad.naive.ttft_p95 >}} | {{< var c18.a100.lad.naive.tpot >}} ms | {{< var c18.a100.lad.naive.good >}}% |
+| + KV cache | {{< var c18.spark.lad.cache.tps >}} | {{< var c18.spark.lad.cache.ttft_p95 >}} | {{< var c18.spark.lad.cache.tpot >}} ms | {{< var c18.spark.lad.cache.good >}}% | {{< var c18.a100.lad.cache.tps >}} | {{< var c18.a100.lad.cache.ttft_p95 >}} | {{< var c18.a100.lad.cache.tpot >}} ms | {{< var c18.a100.lad.cache.good >}}% |
+| + static batching | {{< var c18.spark.lad.static.tps >}} | {{< var c18.spark.lad.static.ttft_p95 >}} | {{< var c18.spark.lad.static.tpot >}} ms | {{< var c18.spark.lad.static.good >}}% | {{< var c18.a100.lad.static.tps >}} | {{< var c18.a100.lad.static.ttft_p95 >}} | {{< var c18.a100.lad.static.tpot >}} ms | {{< var c18.a100.lad.static.good >}}% |
+| + continuous batching | {{< var c18.spark.lad.continuous.tps >}} | {{< var c18.spark.lad.continuous.ttft_p95 >}} | {{< var c18.spark.lad.continuous.tpot >}} ms | {{< var c18.spark.lad.continuous.good >}}% | {{< var c18.a100.lad.continuous.tps >}} | {{< var c18.a100.lad.continuous.ttft_p95 >}} | {{< var c18.a100.lad.continuous.tpot >}} ms | {{< var c18.a100.lad.continuous.good >}}% |
+| + chunked prefill | {{< var c18.spark.lad.chunked.tps >}} | {{< var c18.spark.lad.chunked.ttft_p95 >}} | {{< var c18.spark.lad.chunked.tpot >}} ms | {{< var c18.spark.lad.chunked.good >}}% | {{< var c18.a100.lad.chunked.tps >}} | {{< var c18.a100.lad.chunked.ttft_p95 >}} | {{< var c18.a100.lad.chunked.tpot >}} ms | {{< var c18.a100.lad.chunked.good >}}% |
+| + paged cache | {{< var c18.spark.lad.paged.tps >}} | {{< var c18.spark.lad.paged.ttft_p95 >}} | {{< var c18.spark.lad.paged.tpot >}} ms | {{< var c18.spark.lad.paged.good >}}% | {{< var c18.a100.lad.paged.tps >}} | {{< var c18.a100.lad.paged.ttft_p95 >}} | {{< var c18.a100.lad.paged.tpot >}} ms | {{< var c18.a100.lad.paged.good >}}% |
+
+The {{< var a100.name >}} climbs the same ladder with different weights on the rungs. Three rows stand out.
+
+On the first two rungs its cache hardly matters: a token every {{< var c18.a100.lad.naive.tpot >}} ms without it and every {{< var c18.a100.lad.cache.tpot >}} ms with it. This is the closing lesson of @sec-kv again. That GPU pushes a few hundred tokens through this small model almost as quickly as one, so redoing them costs next to nothing. What remains is the fixed cost of a call, which is much the same on both machines.
+
+Chunked prefill is the second. On the Spark it took the worst pause from {{< var c18.spark.lad.continuous.pause >}} to {{< var c18.spark.lad.chunked.pause >}}. On the A100 the same rung moved it from {{< var c18.a100.lad.continuous.pause >}} to {{< var c18.a100.lad.chunked.pause >}}. There was little to gain there: with prompts read whole the worst pause was already only {{< var c18.a100.lad.continuous.pause >}}, because that GPU reads the longest prompt of the workload in the time of a few ordinary steps. Cutting it into pieces replaces one short stall with several calls that each pay the fixed cost.
+
+The third is the last row. Both machines write about the same number of tokens per second on the top rung, and that is no coincidence. An engine that keeps up with its arrivals writes tokens at the rate they are asked for, whatever it runs on.
+
+## What each knob changes
+
+The ladder ended on one set of settings. They are not the best settings, because there is no such thing: the right values depend on the load. To see what each knob is for, the next script makes the load harder. It keeps the same {{< var c18.spark.lad.requests >}} requests and sends them at {{< var c18.spark.knob.rate >}} per second where the ladder sent {{< var c18.spark.lad.rate >}}. Then it starts from the top rung and turns one knob at a time, leaving the other two alone.
+
+{{< include _generated/out_c18_knobs.html >}}
+
+### The concurrency cap
+
+`max_running` is the most requests the engine will have in progress at once, whatever the memory allows.
+
+::: {#fig-c18-cap}
+{{< include _generated/fig_c18_cap.html >}}
+
+The share of requests served within the promise, by concurrency cap, at {{< var c18.spark.knob.rate >}} requests per second on the {{< var spark.name >}}.
+:::
+
+With a cap of 4 the engine is a small, fast room with a long queue outside. Those inside get a token every {{< var c18.spark.knob.max_running.v4.tpot >}} ms, and the 95th percentile of TTFT is {{< var c18.spark.knob.max_running.v4.ttft_p95 >}}. A cap of 64 is no cap at all at this load. Up to {{< var c18.spark.knob.max_running.v64.peak >}} requests were in one step, the TTFT at the 95th percentile was {{< var c18.spark.knob.max_running.v64.ttft_p95 >}}, and a token took {{< var c18.spark.knob.max_running.v64.tpot >}} ms on average. The best share of good requests, {{< var c18.spark.knob.best_good >}}%, came from a cap of {{< var c18.spark.knob.best_cap >}}.
+
+The cap decides where the waiting happens. A low cap makes people wait at the door, and that shows up as TTFT. No cap lets everybody in and makes them wait between tokens, and that shows up as TPOT: a mean of {{< var c18.spark.knob.max_running.v64.tpot >}} ms leaves a good many requests above the {{< var c18.spark.lad.slo_tpot >}} ms limit. So `max_running` is best thought of as a promise about TPOT, paid for by those who have not started yet. And the right cap moves with the load. At the ladder's {{< var c18.spark.lad.rate >}} requests per second the engine never had more than {{< var c18.spark.lad.paged.peak >}} requests in one step, so any cap above that would have changed nothing. At {{< var c18.spark.knob.rate >}} per second, the settings the ladder ended on serve only {{< var c18.spark.knob.max_running.v64.good >}}% of requests well, and a cap is what brings that back up.
+
+### The token budget
+
+`token_budget` is the most tokens one step may carry, and so, once the writers are served, the largest piece of a prompt that can be read in one step.
+
+::: {#fig-c18-budget-pause}
+{{< include _generated/fig_c18_budget_pause.html >}}
+
+The longest gap between two tokens of any answer, by token budget.
+:::
+
+::: {#fig-c18-budget-ttft}
+{{< include _generated/fig_c18_budget_ttft.html >}}
+
+The 95th percentile of the time to first token, by token budget. The two charts pull in opposite directions.
+:::
+
+A small budget keeps every step short. With 128 tokens a step the worst pause in any answer was {{< var c18.spark.knob.token_budget.v128.pause >}}, against {{< var c18.spark.knob.token_budget.vnone.pause >}} with no limit at all. But the budget is also a limit on how fast the whole engine can read: no more than a budget's worth of prompt goes through the model per step, however many requests are waiting for it. At 128 tokens a step the {{< var c18.spark.lad.prompt_tokens >}} prompt tokens of the workload queue up behind one another, and the 95th percentile of TTFT is {{< var c18.spark.knob.token_budget.v128.ttft_p95 >}}. With a budget of 512 it is {{< var c18.spark.knob.token_budget.v512.ttft_p95 >}}, and with larger budgets it is lower still.
+
+At this load the larger budgets also served more requests well: {{< var c18.spark.knob.token_budget.v2048.good >}}% with 2,048 against {{< var c18.spark.knob.token_budget.v512.good >}}% with 512. A prompt read in one call costs less in total than the same prompt read in several, so the engine has more time left for writing: a token took {{< var c18.spark.knob.token_budget.v2048.tpot >}} ms on average, against {{< var c18.spark.knob.token_budget.v512.tpot >}} ms with 512. The budget is a dial between smooth streams and quick starts, and where to set it depends on how long the machine takes to read a whole prompt. On the {{< var a100.name >}}, which reads a prompt several times faster, a budget of 512 made the worst pause longer: {{< var c18.a100.knob.token_budget.v512.pause >}}, against {{< var c18.a100.knob.token_budget.vnone.pause >}} with no limit.
+
+### The block size
+
+`block` is how many tokens one cache block holds.
+
+::: {#fig-c18-block}
+{{< include _generated/fig_c18_block.html >}}
+
+The most requests the engine had in one step, by block size, with the same {{< var c18.spark.lad.places >}} places of memory.
+:::
+
+Blocks of 16 and blocks of 256 tokens behave alike here: up to {{< var c18.spark.knob.block.v16.peak >}} and {{< var c18.spark.knob.block.v256.peak >}} requests in a step. A block size wastes, on average, half a block for each request, the unused end of its last block, and that only bites once a block is a large part of a typical request. At 4,096 every request takes a whole block, the pool is the slot cache of the lower rungs again, and no more than {{< var c18.spark.knob.block.v4096.peak >}} requests fit, with a TTFT at the 95th percentile of {{< var c18.spark.knob.block.v4096.ttft_p95 >}}.
+
+In this engine a small block costs nothing, because the place of every token is worked out once, at admission. An attention kernel that walks the block table as it reads would feel smaller blocks as more jumps. That side of the trade is not measured here.
+
+## A check from outside
+
+Everything so far compared the engine with itself, and an engine that is consistently wrong would pass every one of those comparisons. One more check is needed, against something this chapter did not write.
+
+The reference is the library the weights came from. Its own attention and its own cache, the ones used in @sec-intro and @sec-kv, share no code with the block pool or the model runner of this chapter. The last script takes the first {{< var c18.spark.check.requests >}} requests of the ladder and answers each of them three times: with the library's own loop, one request at a time; with the engine, one request at a time; and with the engine as the top rung of the ladder, all of them arriving on schedule and sharing steps.
+
+{{< include _generated/out_c18_check.html >}}
+
+Two things are being checked. The first is speed. One at a time, the library takes {{< var c18.spark.check.library >}} ms for a token and the engine {{< var c18.spark.check.engine >}} ms. The two are close, as they should be: both run the same layers, and they differ only in how the cache is stored and read. A step of the engine costs what a step of the library costs.
+
+The second is the text. Served one at a time, {{< var c18.spark.check.same_alone >}} of the {{< var c18.spark.check.requests >}} answers are the library's answers, token for token. Served all together, {{< var c18.spark.check.same_together >}} are. Any that differ are the near ties of 16-bit arithmetic again. In the tests, in 32 bits, the engine and the library agree on every token. On the {{< var a100.name >}} the same script finds {{< var c18.a100.check.same_alone >}} and {{< var c18.a100.check.same_together >}} of {{< var c18.a100.check.requests >}}, with {{< var c18.a100.check.library >}} ms a token for the library and {{< var c18.a100.check.engine >}} ms for the engine.
+
+## What the small engine leaves out
+
+Two hundred lines cannot hold everything. Here is what a production engine such as vLLM has that this one does not. None of the items in this list was measured in this chapter.
+
+- **Blocks on demand, and preemption.** Handing out blocks as an answer grows fits more requests than reserving at the door, and needs a plan for the moment the pool runs dry. The chapter on a cache that does not fit builds one.
+- **Attention that reads blocks in place**, and one call per step. Both remove costs this engine pays on every step: the copy, and the fixed cost of each extra call.
+- **Sharing between requests.** Two requests that begin with the same system prompt could share the blocks that hold it. Nothing in this pool counts how many requests point at a block, which is what the chapter on reusing prefixes adds.
+- **Smarter queues.** Admission is first come, first served, with no priorities, no deadlines and no limit per user. A request too large for the pool waits for ever at the head of the queue, where a real server would refuse it at once.
+- **Everything around the model.** Turning text into tokens and back, a network server, cancelling a request whose user has gone away, constrained output, more than one GPU. Each is real work, and none of it changes the loop.
+
+The last point is the one to hold on to. The step in @fig-c18-step, admit, plan, run, sample, stream, is the step of every engine of this kind. What separates a small one from a large one is how well each part is made, and not what the parts are.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A request has 500 tokens in `ids` and its `cached` is 499. Which state is it in, and what will the next step do for it?"}
+It is in decode. One token, the one it wrote last, is not yet in the cache. The next step puts that token through the model together with every other writer, stores its key and value, and samples the token after it.
+:::
+
+::: {.callout-note collapse="true" title="With a token budget of 512, nine requests are writing and two newcomers have prompts of 300 and 400 tokens. What goes into the next step?"}
+Nine tokens for the writers, which leaves room for 503 prompt tokens. The newcomer admitted first gets all 300 of its tokens read and receives its first token. The second gets 203 tokens read and waits for the rest.
+:::
+
+::: {.callout-note collapse="true" title="The pool has 32,768 places. With blocks of 4,096, how many requests with a 200-token prompt and a 50-token answer can be in progress at once? And with blocks of 16?"}
+With blocks of 4,096 each request takes a whole block, so 8. With blocks of 16 each needs 250 tokens rounded up to 256, which is 16 blocks out of 2,048, so 128 would fit in memory. Whether the GPU can serve 128 at an acceptable pace is a separate question, and it is what `max_running` is for.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: the paged cache made the engine faster, so a step with blocks of 16 must take less time than the same step with one slot per request."}
+A step with the same requests in it takes the same time either way. In this engine both read the cache through the same gather. Paging does not speed up any step. It lets more requests into each step, because short requests stop locking away memory they will never use, and more tokens come out of a step that costs only a little more.
+:::
+
+## What to remember
+
+- An engine is six parts in a loop: queue, scheduler, block pool, model runner, sampler, streamer. Each step admits, plans, runs the model, samples and streams.
+- A request moves through four states, waiting, prefill, decode and done. TTFT is the time in the first two, and TPOT is the pace of the third.
+- The techniques of the book are settings of that one loop: keep the cache, admit after every step, cap the tokens of a step, cut the memory into small blocks.
+- Each rung of the ladder fixes the problem the previous rung exposed, and several of them improve one number by spending another.
+- Throughput alone can hide users who waited too long. Goodput counts only the requests that were served within the promise.
+- Sharing a step changes when a token is computed and never which request's cache it reads.

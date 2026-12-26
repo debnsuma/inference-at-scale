@@ -31,6 +31,7 @@ book:
     - 15-forgetting-tokens.qmd
     - 16-choosing-the-next-token.qmd
     - 17-less-overhead-per-step.qmd
+    - 18-an-engine-end-to-end.qmd
 
 format:
   html:
