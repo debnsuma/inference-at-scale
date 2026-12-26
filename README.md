@@ -1,5 +1,7 @@
 # Inference at Scale
 
+**Read the book: <https://debnsuma.github.io/inference-at-scale/>** ([PDF](https://debnsuma.github.io/inference-at-scale/Inference-at-Scale.pdf))
+
 LLM inference at scale, from first principles. A book with code you can run: every idea is
 explained with a diagram, the maths behind it, and a short script that measures it on a real GPU.
 

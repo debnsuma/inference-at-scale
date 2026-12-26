@@ -26,6 +26,33 @@ document.querySelectorAll('.ias-panel').forEach(function (panel) {
   });
 });
 
+// Step-through animations: Back, Play and Next over a short run of frames.
+document.querySelectorAll('.ias-anim').forEach(function (box) {
+  var frames = box.querySelectorAll('.ias-frame');
+  var count = box.querySelector('.ias-count');
+  var caption = box.querySelector('.ias-framecap');
+  var play = box.querySelector('[data-act="play"]');
+  var at = 0, timer = null;
+  function show(i) {
+    at = (i + frames.length) % frames.length;
+    frames.forEach(function (f, k) { f.classList.toggle('active', k === at); });
+    count.textContent = (at + 1) + ' / ' + frames.length;
+    caption.textContent = frames[at].dataset.caption;
+  }
+  function stop() { clearInterval(timer); timer = null; play.textContent = 'Play'; }
+  box.querySelector('[data-act="back"]').onclick = function () { stop(); show(at - 1); };
+  box.querySelector('[data-act="next"]').onclick = function () { stop(); show(at + 1); };
+  play.onclick = function () {
+    if (timer) { stop(); return; }
+    if (at === frames.length - 1) show(0);
+    play.textContent = 'Pause';
+    timer = setInterval(function () {
+      if (at === frames.length - 1) { stop(); return; }
+      show(at + 1);
+    }, Number(box.dataset.interval) || 1600);
+  };
+});
+
 // Mark the section being read in the left-hand index.
 (function () {
   var links = document.querySelectorAll('.ias-sections.here a');

@@ -49,6 +49,11 @@ h3, .ias-cap { break-after: avoid; }
 .ias-figure { max-width: 92%; }
 .ias-listing { font-size: 7.6pt; overflow: visible; }
 .ias-term pre { font-size: 7.2pt; white-space: pre-wrap; }
+.ias-controls { display: none !important; }
+.ias-frames { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.ias-frame { display: block !important; break-inside: avoid; border: 1px solid var(--grid); padding: 6px; }
+.ias-framecap-print { display: block; font-size: 8pt; margin: 4px 0 0; color: var(--ink); }
+.ias-anim { break-inside: auto; }
 .ias-line { white-space: pre-wrap; min-width: 0; }
 .ias-src { overflow-wrap: anywhere; }
 pre.sourceCode { white-space: pre-wrap; font-size: 8pt; }

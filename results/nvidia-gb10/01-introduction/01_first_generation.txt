@@ -4,4 +4,4 @@ answer: The sky appears blue because molecules in the Earth's atmosphere scatter
 
 time to first token:      24.2 ms   (prefill of 22 tokens)
 time per output token:    23.6 ms   (42 tokens per second)
-whole answer:           1084.7 ms   for 45 tokens
+whole answer:           1087.2 ms   for 45 tokens

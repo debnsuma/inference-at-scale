@@ -1,9 +1,9 @@
 model: Qwen/Qwen3-1.7B
 
  prompt     prefill    prefill rate   decode step    decode rate
-    128     33.1 ms      3867 tok/s       32.7 ms       31 tok/s
-    512     42.1 ms     12173 tok/s       28.8 ms       35 tok/s
-   2048     68.1 ms     30061 tok/s       28.9 ms       35 tok/s
-   8192    230.7 ms     35509 tok/s       28.9 ms       35 tok/s
+    128     34.1 ms      3751 tok/s       33.3 ms       30 tok/s
+    512     42.2 ms     12144 tok/s       28.9 ms       35 tok/s
+   2048     68.5 ms     29909 tok/s       29.0 ms       34 tok/s
+   8192    232.2 ms     35285 tok/s       29.0 ms       34 tok/s
 
 Prefill reads thousands of tokens per second. Decode writes tens. Same model, same GPU.

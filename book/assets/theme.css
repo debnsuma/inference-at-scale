@@ -82,6 +82,22 @@ figure.quarto-float figcaption .quarto-float-caption-label, .quarto-float-captio
 .ias-term .ias-scope { color: var(--bg); }
 .ias-panel .ias-code { margin: 0; }
 
+/* Step-through animations. */
+.ias-anim { margin: 0.4rem 6px 0.9rem 0; }
+.ias-frames { padding: 12px; }
+.ias-frame { display: none; }
+.ias-frame.active { display: block; }
+.ias-frame svg { display: block; width: 100%; height: auto; }
+.ias-framecap-print { display: none; }
+.ias-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-top: 2px solid var(--ink); background: var(--surface); font-family: var(--font-mono); font-size: 0.76rem; }
+.ias-controls button { font: inherit; font-weight: 600; min-width: 4.2em; padding: 5px 10px; background: var(--white); color: var(--ink); border: 2px solid var(--ink); box-shadow: 2px 2px 0 var(--ink); cursor: pointer; }
+.ias-controls button:hover { background: var(--accent-soft); }
+.ias-controls button:active { transform: translate(2px, 2px); box-shadow: none; }
+.ias-controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ias-controls button[data-act="play"] { background: var(--accent); }
+.ias-count { color: var(--mute); min-width: 4em; }
+.ias-framecap { flex: 1; min-width: 12em; color: var(--ink); font-family: var(--font-body); font-size: 0.9rem; }
+
 /* Figure blocks that link to code. */
 .ias-blk { cursor: pointer; outline: none; transition: opacity 0.15s; }
 .ias-panel.has-active .ias-blk:not(.active) { opacity: 0.25; }
