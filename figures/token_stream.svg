@@ -17,6 +17,8 @@
   --dim-V: #2F9E44;
   --dim-B: #495057;
   --dim-1: #9A9A94;
+  --dim-P: #C2410C;
+  --dim-G: #5C940D;
   --syn-kw: #B4307A;
   --syn-fn: #1971C2;
   --syn-str: #2F7D32;
@@ -75,4 +77,6 @@
 .f-edge.eV { stroke: var(--dim-V); } .f-dim.dV { fill: var(--dim-V); }
 .f-edge.eB { stroke: var(--dim-B); } .f-dim.dB { fill: var(--dim-B); }
 .f-edge.e1 { stroke: var(--dim-1); } .f-dim.d1 { fill: var(--dim-1); }
+.f-edge.eP { stroke: var(--dim-P); } .f-dim.dP { fill: var(--dim-P); }
+.f-edge.eG { stroke: var(--dim-G); } .f-dim.dG { fill: var(--dim-G); }
 </style><rect width="720" height="250" fill="var(--bg)"/><defs><marker id="f-ah" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 Z" class="f-head"/></marker></defs><rect x="20" y="70" width="180" height="80" rx="0" class="f-box"/><rect x="20" y="48" width="59.6" height="18" rx="0" class="f-tag"/><text x="49.8" y="61" class="f-taglbl" text-anchor="middle">prompt</text><text x="110" y="106" class="f-lbl" text-anchor="middle">In two sentences, why</text><text x="110" y="126" class="f-lbl" text-anchor="middle">is the sky blue?</text><polyline class="f-wire" points="200,110 288,110" marker-end="url(#f-ah)"/><text x="244" y="100" class="f-lbl small mute" text-anchor="middle">read once</text><rect x="290" y="60" width="110" height="100" rx="0" class="f-box dark"/><text x="345" y="116" class="f-lbl head inv" text-anchor="middle">model</text><polyline class="f-wire" points="400,110 452,110" marker-end="url(#f-ah)"/><rect x="456" y="48" width="219.2" height="18" rx="0" class="f-tag"/><text x="565.6" y="61" class="f-taglbl" text-anchor="middle">answer, one token at a time</text><rect x="456" y="78" width="45" height="30" rx="0" class="f-chip"/><text x="478.5" y="98" class="f-lbl" text-anchor="middle">The</text><rect x="507" y="78" width="45" height="30" rx="0" class="f-chip"/><text x="529.5" y="98" class="f-lbl" text-anchor="middle">sky</text><rect x="558" y="78" width="81" height="30" rx="0" class="f-chip"/><text x="598.5" y="98" class="f-lbl" text-anchor="middle">appears</text><rect x="645" y="78" width="54" height="30" rx="0" class="f-chip"/><text x="672" y="98" class="f-lbl" text-anchor="middle">blue</text><rect x="456" y="118" width="81" height="30" rx="0" class="f-chip hot"/><text x="496.5" y="138" class="f-lbl" text-anchor="middle">because</text><rect x="543" y="118" width="44" height="30" rx="0" class="f-chip ghost"/><rect x="593" y="118" width="44" height="30" rx="0" class="f-chip ghost"/><polyline class="f-wire" points="496.5,148 496.5,206 345,206 345,161" marker-end="url(#f-ah)"/><text x="420.75" y="226" class="f-lbl small mute" text-anchor="middle">the newest token goes back in, to predict the next one</text></svg>

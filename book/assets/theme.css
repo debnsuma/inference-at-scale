@@ -16,7 +16,8 @@ strong { font-weight: 700; }
 .lede { font-size: 1.28rem; line-height: 1.5; color: var(--mute); max-width: 36em; margin-bottom: 2rem; }
 
 /* Dimension letters keep one colour everywhere. */
-.dS, .dD, .dH, .dd, .dL, .dV, .dB, .d1 { font-style: italic; font-weight: 700; }
+.dS, .dD, .dH, .dd, .dL, .dV, .dB, .d1, .dP, .dG { font-style: italic; font-weight: 700; }
+.dP, .dim-P { color: var(--dim-P); } .dG, .dim-G { color: var(--dim-G); }
 .dS { color: var(--dim-S); } .dD { color: var(--dim-D); } .dH { color: var(--dim-H); } .dd { color: var(--dim-d); }
 .dL { color: var(--dim-L); } .dV { color: var(--dim-V); } .dB { color: var(--dim-B); } .d1 { color: var(--dim-1); }
 .dim-S { color: var(--dim-S); } .dim-D { color: var(--dim-D); } .dim-H { color: var(--dim-H); } .dim-d { color: var(--dim-d); }

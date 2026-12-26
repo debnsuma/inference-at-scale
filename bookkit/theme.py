@@ -22,6 +22,8 @@ TOKENS = {
     "dim-V": "#2F9E44",  # vocabulary
     "dim-B": "#495057",  # batch
     "dim-1": "#9A9A94",  # a single item
+    "dim-P": "#C2410C",  # parameters
+    "dim-G": "#5C940D",  # GPUs
     # Syntax colours for code listings.
     "syn-kw": "#B4307A",
     "syn-fn": "#1971C2",
@@ -46,6 +48,8 @@ DIMS = {
     "V": "vocabulary size",
     "B": "batch: sequences processed together",
     "1": "a single item",
+    "P": "parameters in the model",
+    "G": "GPUs working together",
 }
 
 
@@ -104,7 +108,7 @@ FIGURE_CSS = """
 
 def page_head() -> str:
     """Fonts, colour tokens, figure styles and coloured maths letters for every page."""
-    macros = {f"d{k}": f"\\textcolor{{{TOKENS[f'dim-{k}']}}}{{{k}}}" for k in "SDHdLVB"}
+    macros = {f"d{k}": f"\\textcolor{{{TOKENS[f'dim-{k}']}}}{{{k}}}" for k in "SDHdLVBPG"}
     macros["dHkv"] = f"\\textcolor{{{TOKENS['dim-H']}}}{{H_{{kv}}}}"
     fonts = ("https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800"
              "&family=Inter:ital,wght@0,400;0,600;0,700;1,400;1,700"

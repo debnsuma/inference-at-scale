@@ -9,6 +9,11 @@ book:
   repo-url: https://github.com/debnsuma/inference-at-scale
   repo-actions: [source, issue]
   page-navigation: true
+  sidebar:
+    tools:
+      - icon: file-earmark-pdf
+        href: Inference-at-Scale.pdf
+        text: Download the book as a PDF
   chapters:
     - index.qmd
     - 01-introduction.qmd

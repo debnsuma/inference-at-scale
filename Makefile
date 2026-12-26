@@ -37,3 +37,4 @@ book:
 	$(KIT) bookkit.build
 	cd book && quarto render
 	$(KIT) bookkit.site book/_book
+	$(KIT) bookkit.pdf book
