@@ -136,3 +136,19 @@ def panel(figure_svg: str, path: str, scope, steps: dict[int, list[str]], layout
     return ('<p class="ias-hint">Select a numbered block or a line of code to see its counterpart.</p>'
             f'<div class="{cls}"><div class="ias-card ias-fig">{figure_svg}</div>'
             f'{listing(path, scope, steps)}</div>')
+
+
+def terminal(command: str, output: str, where: str, clip: tuple[str, str] | None = None) -> str:
+    """A command and what it printed on a real machine. clip=(first, last) keeps only the lines
+    from the one containing `first` to the one containing `last`."""
+    lines = output.rstrip("\n").splitlines()
+    if clip:
+        try:
+            a = next(i for i, text in enumerate(lines) if clip[0] in text)
+            b = next(i for i in range(len(lines) - 1, -1, -1) if clip[1] in lines[i])
+        except StopIteration:
+            raise ListingError(f"{command}: output has no line with {clip!r}") from None
+        lines = lines[a:b + 1]
+    body = escape("\n".join(lines))
+    return (f'<div class="ias-card ias-term"><div class="ias-cap"><span>$ {escape(command)}</span>'
+            f'<span class="ias-scope">{escape(where)}</span></div><pre>{body}</pre></div>')

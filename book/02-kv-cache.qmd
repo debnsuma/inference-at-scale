@@ -1,12 +1,14 @@
 # The KV cache {#sec-kv}
 
 ::: lede
-Without help, a model rereads everything it has written before adding each new word. The KV cache lets it remember instead. It is the reason generation is fast, and the reason serving runs out of memory.
+Left to itself, a language model rereads everything it has written before adding each new word. The KV cache lets it remember instead. It is the reason generation is fast, and, as this chapter will show, it is also the reason a serving system runs out of memory.
 :::
 
 ## A loop that repeats itself
 
-Start with the plainest way to generate text. Give the model the sequence, take its prediction for the next token, add that token to the sequence, and go again.
+The previous chapter ended on a puzzle. To choose the next token, the model must take the whole conversation so far into account. Yet a decode step with eight thousand tokens of context took about as long as one with a hundred. Something is saving the model from redoing its work. To appreciate what, it helps to first see the work being redone.
+
+So set the trick aside and generate text in the plainest way possible. Hand the model the sequence. Take its prediction for the next token. Glue that token onto the end. Hand the model the longer sequence, and continue.
 
 ::: {#fig-naive-loop .column-page-right}
 {{< include _generated/panel_naive_loop.html >}}
@@ -14,9 +16,13 @@ Start with the plainest way to generate text. Give the model the sequence, take 
 Generation without a cache. The whole sequence goes in on every step, and one row of the result is kept.
 :::
 
-The loop is correct, and it is wasteful. On every step the model works through all [S]{.dS} tokens and produces a row of scores for each. Only the last row is used. The rows before it are the same rows the previous step already produced.
+This loop is correct. It produces exactly the right text. It is also remarkably wasteful, and the waste is easy to miss because it hides inside the single call `model(ids)`.
 
-@fig-triangle shows it for a prompt of {{< var tiny.prompt_len >}} tokens and {{< var tiny.steps >}} generated tokens.
+Remember that the model returns one row of scores for *every* position in its input. If [S]{.dS} tokens go in, [S]{.dS} rows come out. To choose the next token we need only the last row. The others say what the model would have predicted after the first token, after the second, and so on, and we already used those answers on earlier steps. On every step the model recomputes all of them and we throw them away.
+
+A small script makes the waste visible. It uses a tiny model with random weights, so it runs on any laptop in under a second, and it counts how many token positions go through the model on each step.
+
+{{< include _generated/out_naive_loop.html >}}
 
 ::: {#fig-triangle}
 {{< include _generated/fig_naive_triangle.html >}}
@@ -24,17 +30,29 @@ The loop is correct, and it is wasteful. On every step the model works through a
 What goes through the model on each step. Only the marigold squares are new work.
 :::
 
-The model processed {{< var tiny.naive_total >}} token positions. Only {{< var tiny.naive_needed >}} of them were new, so it did {{< var tiny.naive_ratio >}} times the necessary work. The waste grows with length. With a prompt of $P$ tokens and $N$ generated tokens, the loop processes
+With a prompt of {{< var tiny.prompt_len >}} tokens and {{< var tiny.steps >}} generated tokens, the model processed {{< var tiny.naive_total >}} positions in total. Only {{< var tiny.naive_needed >}} of them were positions it had not seen before. It did {{< var tiny.naive_ratio >}} times the necessary work, and this is a toy with a sequence shorter than this sentence.
+
+The triangle in @fig-triangle keeps growing. With a prompt of $P$ tokens and $N$ generated tokens, the loop processes
 
 $$\text{positions} = N * P + \frac{N * (N - 1)}{2}$$
 
-while the number of distinct positions is only $P + N - 1$. And a position is not a fixed cost: inside attention, every position looks at every earlier one. So one pass over [S]{.dS} tokens costs about $\dS * \dS$ in attention, and generating $N$ tokens this way costs on the order of $N * N * N$.
+while the number of distinct positions is only $P + N - 1$. Try a realistic case: a prompt of 1,000 tokens and an answer of 500. The loop pushes about 625,000 positions through the model to produce text that contains 1,500.
 
-To fix this we need to know exactly which results repeat. That means looking inside attention.
+It is worse than a count of positions suggests, because a position is not a fixed amount of work. Inside the model, every token looks at every token before it, so a pass over [S]{.dS} tokens costs roughly $\dS * \dS$ in that part of the computation. Each step is more expensive than the last, and generating $N$ tokens this way costs on the order of $N * N * N$. Double the length of the answer and the work goes up eightfold.
+
+To remove the waste we have to know precisely which results repeat from one step to the next. That means opening the model and looking at the one place where tokens interact with each other.
 
 ## What attention computes
 
-Attention is the only place in a transformer where tokens exchange information. Each token asks a question, every token offers a label and some content, and each token gathers the content whose label fits its question best. The question is the **query**, the label is the **key**, the content is the **value**.
+A transformer is mostly a stack of identical layers, and most of what a layer does, it does to each token separately. There is exactly one operation in which tokens exchange information, and it is called **attention**. It is how the word "it" finds out what "it" refers to, and how the last token of a prompt gathers the meaning of everything before it.
+
+A helpful way to picture attention is a library with an unusual lending system. Every token plays three roles at once.
+
+- It asks a question: "what am I looking for?" This is its **query**.
+- It wears a label that advertises what it has to offer. This is its **key**.
+- It carries the content that it hands over to whoever finds the label useful. This is its **value**.
+
+Each token compares its question with the label of every token, decides how relevant each one is, and takes a blend of their contents weighted by that relevance. A token whose label matches the question well contributes a lot. One that does not match contributes almost nothing.
 
 ::: {#fig-attention-full}
 {{< include _generated/fig_attention_full.html >}}
@@ -42,55 +60,71 @@ Attention is the only place in a transformer where tokens exchange information. 
 Attention over a whole sequence at once, as it runs during training or without a cache. Every tensor has one row per token. Dark tags are names, coloured letters are dimensions.
 :::
 
-Follow @fig-attention-full from the top. The input $X$ has one row per token, shape ([S]{.dS}, [D]{.dD}). Three weight matrices turn it into queries, keys and values:
+@fig-attention-full shows this as a flow of data, and it is worth following from top to bottom with the equations beside it.
+
+The input $X$ has one row for each token and [D]{.dD} numbers in each row, so its shape is ([S]{.dS}, [D]{.dD}). Three matrices of learned weights turn each row into a query, a key and a value:
 
 $$Q = X * W_Q \qquad K = X * W_K \qquad V = X * W_V$$
 
-Each is split into [H]{.dH} heads of width [d]{.dd}, so that different heads can look for different things. Within one head, every query is compared with every key, which gives a square table of scores:
+Notice what this multiplication does and does not do. Row 5 of $K$ is computed from row 5 of $X$ and nothing else. Each token gets its key from its own row. Tokens have not interacted yet.
+
+The results are then cut into [H]{.dH} **heads**, each of width [d]{.dd}. Each head runs the same procedure independently, which lets one head track, say, grammatical agreement while another tracks which name a pronoun refers to. That is why these tensors are drawn as stacks. Within one head, every query is compared with every key, giving a square table of scores with one row per asking token and one column per token being asked:
 
 $$A = \text{softmax}\left(\frac{Q * K^\top}{\sqrt{\dd}} + M\right)$$
 
-Row $i$ of $A$ says how much token $i$ draws from each token. $M$ is the **causal mask**: it removes the entries where a token would look at a later one, the grey triangle in the figure. Then each token collects its weighted mix of values:
+Row $i$ of $A$ holds the weights token $i$ gives to every token, and they add up to 1. The term $M$ is the **causal mask**. A model that is predicting what comes next must not be allowed to peek at later tokens, so the mask removes every entry in which a token would look forward. That is the grey triangle in the figure. Token 0 can see only itself. Token 1 can see tokens 0 and 1. The last token can see everything.
+
+Finally each token collects its weighted blend of values:
 
 $$O = A * V$$
 
-Now the observation that the whole chapter rests on. Because of the mask, token $i$ only ever looks at tokens $0$ to $i$. And row $i$ of $K$ is computed from row $i$ of $X$ alone. So when a new token is added to the end:
+Now comes the observation on which this whole chapter rests. Put two facts together.
 
-- the keys and values of every earlier token come out **exactly as before**, and
-- the only new rows are the key, the value and the query of the new token.
+- Because of the mask, token $i$ looks only at tokens $0$ to $i$. Nothing that comes later can affect it.
+- The key and the value of token $i$ are computed from token $i$ alone.
 
-The loop in @fig-naive-loop recomputes all of them anyway.
+So think about what happens when a new token is added at the end of the sequence. The earlier tokens cannot see it. Their keys and values depend only on themselves. Therefore the key and value of every earlier token come out *exactly* as they did on the previous step, to the last decimal place. This holds in every layer of the model, since the input to each layer for an earlier token is unchanged as well.
+
+The only rows that are new are the query, key and value of the token that was just added. The loop in @fig-naive-loop recomputes all the others anyway, every single step.
 
 ## Keep the keys and the values
 
-The fix is to store $K$ and $V$ after computing them, and on the next step compute only the new row. For the token at step $t$:
+Once the repetition is seen clearly, the remedy is almost obvious: compute each key and value once, store it, and on later steps compute only what is new.
+
+Write $x_t$ for the token added at step $t$. The model projects that one row:
 
 $$k_t = x_t * W_K \qquad v_t = x_t * W_V \qquad q_t = x_t * W_Q$$
 
+It places the new key and value underneath the ones it stored earlier:
+
 $$K_t = \begin{bmatrix} K_{t-1} \\ k_t \end{bmatrix} \qquad V_t = \begin{bmatrix} V_{t-1} \\ v_t \end{bmatrix}$$
+
+And it lets the new query look across all of them:
 
 $$o_t = \text{softmax}\left(\frac{q_t * K_t^\top}{\sqrt{\dd}}\right) * V_t$$
 
-$K_{t-1}$ and $V_{t-1}$ are the **KV cache**. No mask is needed any more, since the cache holds only past tokens. @fig-decode-step shows one such step beside the code.
+The stored $K_{t-1}$ and $V_{t-1}$ are the **KV cache**: K for keys, V for values. The mask has vanished from the formula, and not by mistake. Its job was to hide later tokens, and the cache contains only earlier ones, so there is nothing left to hide.
+
+@fig-decode-step shows one such step with its code. Compare the heights of the tensors with @fig-attention-full. There, everything was [S]{.dS} rows tall. Here, everything computed in the step is a single row, and only the cache is tall.
 
 ::: {#fig-decode-step .column-page-right}
 {{< include _generated/panel_decode_step.html >}}
 
-One decode step with a KV cache. Compare the height of each tensor with @fig-attention-full: everything computed in this step is a single row, and only the cache is tall.
+One decode step with a KV cache. Everything computed in this step is a single row, and only the cache is tall.
 :::
 
-1. **Project the new token only.** One row goes in, and one row each of $q$, $k$ and $v$ comes out.
-2. **Append to the cache.** The new $k$ and $v$ are added under the stored rows. The cache is now [S]{.dS} rows tall.
-3. **Score against every key.** One query against [S]{.dS} keys gives a single row of weights instead of a square table.
-4. **Mix the values.** The weights combine all [S]{.dS} values into one output row.
+1. **Project the new token only.** One row goes in, and one row each of $q$, $k$ and $v$ comes out. This used to be a multiplication over all [S]{.dS} rows.
+2. **Append to the cache.** The new $k$ and $v$ are added under the stored rows. In the code this is the `torch.cat` that joins the old cache with the new row.
+3. **Score against every key.** A single query is compared with all [S]{.dS} keys. The result is one row of weights where there used to be a square table.
+4. **Blend the values.** The weights combine all [S]{.dS} values into one output row, which goes on to the rest of the layer.
 
-Queries are not cached. A query is used once, by its own token, and never again.
+A natural question is why queries are not cached too. The answer is that nobody ever asks for an old query again. A query is a token's own question, used once, at the moment that token is processed. Keys and values are different: every later token will read them.
 
-The cost of a step drops from about $\dS * \dS$ to about $1 * \dS$. Over a whole answer, $N * N * N$ becomes $N * N$.
+Count what was saved. Without the cache, a step at length [S]{.dS} compared [S]{.dS} queries with [S]{.dS} keys, about $\dS * \dS$ comparisons. With it, the step compares one query with [S]{.dS} keys. And every other part of the model, which treats tokens separately, now runs on one token instead of all of them. Over a whole answer, the cost falls from the order of $N * N * N$ to the order of $N * N$.
 
 ## The loop, with a cache
 
-With attention able to reuse its past, the generation loop changes shape. This is where prefill and decode from @sec-intro come from.
+With attention able to reuse its past, the generation loop takes on a new shape, and it is the shape you already met in @sec-intro.
 
 ::: {#fig-cached-loop .column-page-right}
 {{< include _generated/panel_cached_loop.html >}}
@@ -98,29 +132,29 @@ With attention able to reuse its past, the generation loop changes shape. This i
 Generation with a KV cache. The prompt is processed once. After that, each step feeds in one token together with the cache.
 :::
 
-**Prefill** runs the prompt through the model once and fills the cache. **Decode** then feeds a single token per step and extends the cache by one row.
+The first call runs the whole prompt through the model and, as a by-product, fills the cache. That is **prefill**, and now the name makes sense. Every later call passes in a single token along with the cache, and receives the scores for the next token and a cache that is one row longer. That is **decode**. The two phases that looked like two different workloads in the previous chapter are simply the two halves of this loop.
 
-## The same answer for less work
+There is one claim here that should not be taken on trust. A cache stores results. It does not approximate them. So generating with a cache must give *exactly* the same text as generating without one. The next script checks this by generating 48 tokens both ways and comparing.
 
-A cache stores results. It does not approximate them. So the output with a cache must match the output without one. The script `02_cache_equivalence.py` generates 48 tokens both ways and compares:
+{{< include _generated/out_equivalence.html >}}
 
-| | Without a cache | With a cache |
-|---|---:|---:|
-| Tokens generated | identical | identical |
-| Largest difference in any score | | {{< var tiny.eq_gap >}} |
-| Positions pushed through the model | {{< var tiny.eq_naive >}} | {{< var tiny.eq_cached >}} |
-
-The tokens are the same and the scores agree to within rounding, for {{< var tiny.eq_ratio >}} times less work. The same check runs as a test on every change to the code.
+The tokens are identical. The scores behind them differ only in the last digits, which is ordinary floating-point rounding: the same arithmetic done in a different order. And the model did {{< var tiny.eq_ratio >}} times less work. The same comparison runs as an automated test every time the code in this repository changes, so the claim cannot quietly stop being true.
 
 ## What it buys: time per token
 
-Now a real model. `03_latency_benchmark.py` starts from a context of a given length and times each generated token of `{{< var model >}}`, with the cache switched off and then on.
+Counting positions in a toy model is a prediction. Now measure the real thing. The next script takes `{{< var model >}}`, starts from a context of a given length, and times every generated token, first with the cache switched off and then with it on.
+
+{{< include _generated/out_latency.html >}}
 
 ::: {#fig-kv-latency}
 {{< include _generated/fig_kv_latency.html >}}
 
 Without the cache, each token costs more the longer the context is. With it, the cost stays nearly flat. Measured on the {{< var spark.name >}}.
 :::
+
+Read the "no cache" column from top to bottom. Every time the context doubles, the time for one token roughly doubles too. At 8,192 tokens each new token takes most of a second, which would make a chat unusable. The "with cache" column barely moves. This is the flat decode line that looked so puzzling at the end of the previous chapter. The final column confirms that both ways produced the same text.
+
+The same script on a much larger GPU tells a slightly different story, and the difference is instructive.
 
 | Context | Spark, no cache | Spark, cache | Spark gain | A100, no cache | A100, cache | A100 gain |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -130,15 +164,13 @@ Without the cache, each token costs more the longer the context is. With it, the
 | 4,096 | {{< var spark.kv.c4096.no >}} ms | {{< var spark.kv.c4096.cache >}} ms | {{< var spark.kv.c4096.speedup >}}x | {{< var a100.kv.c4096.no >}} ms | {{< var a100.kv.c4096.cache >}} ms | {{< var a100.kv.c4096.speedup >}}x |
 | 8,192 | {{< var spark.kv.c8192.no >}} ms | {{< var spark.kv.c8192.cache >}} ms | {{< var spark.kv.c8192.speedup >}}x | {{< var a100.kv.c8192.no >}} ms | {{< var a100.kv.c8192.cache >}} ms | {{< var a100.kv.c8192.speedup >}}x |
 
-Two things are worth a second look.
+On the {{< var a100.name >}}, at 256 tokens, the cache appears to do nothing at all: the two columns are almost equal. It would be easy to conclude from that row that the cache is unimportant on fast hardware. That would be the wrong lesson. A GPU of that size can process a few hundred tokens of a small model in parallel almost as quickly as it processes one. At that scale the time of a pass is set by fixed costs, not by how much arithmetic there is to do, so doing 256 times too much arithmetic costs almost nothing extra. The waste is real. It is simply hidden inside capacity that was idle anyway.
 
-**With the cache, the context length almost stops mattering.** A token costs about the same after 256 tokens as after 8,192. This is the flat decode line from @sec-intro.
-
-**On the larger machine the cache seems to do nothing at short contexts.** At 256 tokens the two columns for the {{< var a100.name >}} are nearly equal. A GPU that size processes a few hundred tokens of a small model in parallel almost as quickly as it processes one, so the time of a pass is set by fixed costs, not by the amount of work. The waste is still there. It only becomes visible once the context is long enough to fill the GPU, and from there the gap doubles each time the context doubles. On a smaller GPU, or with a larger model, the gap opens sooner.
+Once the context is long enough to keep the whole GPU busy, the waste surfaces, and from there the gap doubles each time the context doubles, exactly as on the smaller machine. With a larger model the gap would open sooner. This is a pattern worth remembering whenever a benchmark shows that an optimisation "makes no difference": check whether the hardware was busy enough for the difference to show.
 
 ## What it costs: memory
 
-The time was not saved for free. It was exchanged for memory, and the bill grows with every token.
+Nothing so far has had a downside, which should make an engineer suspicious. The time was not saved for free. It was traded for memory, and the bill grows with every token.
 
 ::: {#fig-cache-growth}
 {{< include _generated/fig_cache_growth.html >}}
@@ -146,7 +178,9 @@ The time was not saved for free. It was exchanged for memory, and the bill grows
 The keys of one head after 5, 6 and 7 tokens. Each new token adds one row, and the row is never removed while the conversation lasts.
 :::
 
-Count what is stored. There is a $K$ and a $V$, so 2 tensors. They exist in each of [L]{.dL} layers. Each layer keeps them for each of its key and value heads, written $\dHkv$. Each head stores [d]{.dd} numbers per token, for [S]{.dS} tokens, and each number takes some bytes:
+Every token that passes through the model leaves a row behind in the cache, and that row stays for as long as the conversation continues. To see how much memory this is, count what is stored, one factor at a time.
+
+There is a $K$ and a $V$, so everything is stored twice. A cache exists in each of the model's [L]{.dL} layers, because each layer runs its own attention on its own inputs. Within a layer there is one for each key and value head, a number written $\dHkv$. Each head stores [d]{.dd} numbers for a token, there are [S]{.dS} tokens, and each number occupies some bytes. Multiply them together:
 
 $$\text{cache bytes} = 2 * \dL * \dHkv * \dd * \dS * \text{bytes per value}$$
 
@@ -156,24 +190,21 @@ $$\text{cache bytes} = 2 * \dL * \dHkv * \dd * \dS * \text{bytes per value}$$
 The formula with the numbers of `{{< var model >}}` filled in. Values are stored in 16 bits, which is 2 bytes.
 :::
 
-$\dHkv$ can be smaller than the number of heads [H]{.dH}. Many recent models let several query heads share one key and value head, precisely to shrink this cache. `{{< var model >}}` has 16 heads and {{< var mem.kv_heads >}} key and value heads.
+One factor needs a comment. $\dHkv$ can be smaller than the number of heads [H]{.dH}. In many recent models several query heads share a single key and value head, an arrangement designed specifically to shrink this cache. `{{< var model >}}` has 16 query heads and {{< var mem.kv_heads >}} key and value heads, so its cache is half the size it would otherwise be.
 
-In code the formula is one line:
+In code, the whole formula is a single line:
 
 {{< include _generated/code_formula_bytes.html >}}
 
-A formula is a claim, so check it. `04_cache_memory.py` asks the model for its cache and adds up the bytes of the actual tensors:
+A formula is a claim about the world, and claims should be tested. The next script asks the real model for its cache after reading contexts of different lengths, adds up the bytes of the actual tensors, and compares the total with the formula. This is the loop that does it:
 
 {{< include _generated/code_measure_cache.html >}}
 
-| Tokens in context | Measured | From the formula |
-|---:|---:|---:|
-| 256 | {{< var mem.s256 >}} MB | {{< var mem.s256 >}} MB |
-| 1,024 | {{< var mem.s1024 >}} MB | {{< var mem.s1024 >}} MB |
-| 4,096 | {{< var mem.s4096 >}} MB | {{< var mem.s4096 >}} MB |
-| 8,192 | {{< var mem.s8192 >}} MB | {{< var mem.s8192 >}} MB |
+{{< include _generated/out_memory.html >}}
 
-They agree to the byte on both machines; the script stops with an error if they ever differ. Each token costs {{< var mem.per_token_kb >}} KB. The same formula applied to the published sizes of other models:
+The two columns agree exactly, and the script would have stopped with an error if they had differed by a single byte. The last column shows the shape of one layer's keys, and every number in it appears in the formula: {{< var mem.kv_heads >}} key and value heads, [S]{.dS} tokens, and {{< var mem.head_dim >}} values per head. Each token costs {{< var mem.per_token_kb >}} KB.
+
+That sounds small. Here is the same formula applied to the published sizes of several other models.
 
 ::: {#fig-model-bytes}
 {{< include _generated/fig_model_bytes.html >}}
@@ -181,15 +212,19 @@ They agree to the byte on both machines; the script stops with an error if they 
 Cache per token of context, for one sequence. Deeper models pay more because the cache exists in every layer.
 :::
 
-Per token these are small numbers. They stop being small when multiplied by a long context. A model that uses {{< var mem.models.llama_3_3_70b.kb >}} KB per token needs {{< var mem.models.llama_3_3_70b.full_gb >}} GB of cache to fill a context of {{< var mem.models.llama_3_3_70b.context >}} tokens, for a single conversation.
+A few hundred kilobytes per token still sounds manageable, until it is multiplied by a long context. A model that uses {{< var mem.models.llama_3_3_70b.kb >}} KB per token needs {{< var mem.models.llama_3_3_70b.full_gb >}} GB of cache to fill a context of {{< var mem.models.llama_3_3_70b.context >}} tokens. That is for one conversation, and it is in addition to the memory the model's weights already occupy.
 
 ## How many users fit
 
-The weights of a model are loaded once and shared by everyone. The cache is not shared: each conversation in progress has its own. So the number of people a GPU can serve at the same moment is set by the cache.
+That last point is where the KV cache stops being a detail of the model and becomes the central problem of serving.
+
+A model's weights are loaded onto the GPU once and are shared by everyone who uses it. One user or a thousand, the weights take the same space. The cache is different. It holds *this* conversation's keys and values, so every conversation in progress needs a cache of its own. The number of people a GPU can serve at the same moment is therefore decided by how many caches fit beside the weights:
 
 $$\text{users} = \frac{\text{GPU memory} - \text{weights} - \text{reserve}}{\text{cache bytes per user}}$$
 
-`05_serving_capacity.py` does this sum for the machine it runs on. The {{< var spark.name >}} has {{< var spark.memory_gb >}} GB. The weights take {{< var spark.cap.weights_gb >}} GB, and after keeping a tenth in reserve, {{< var spark.cap.budget_gb >}} GB is left for caches.
+The last script of the chapter does this sum for whatever machine it runs on.
+
+{{< include _generated/out_capacity.html >}}
 
 ::: {#fig-users}
 {{< include _generated/fig_users.html >}}
@@ -197,28 +232,11 @@ $$\text{users} = \frac{\text{GPU memory} - \text{weights} - \text{reserve}}{\tex
 Conversations that fit in memory at once on the {{< var spark.name >}}, by how long each one is.
 :::
 
-| Context per user | Cache per user | Users on the {{< var spark.name >}} | Users on one A100 |
-|---:|---:|---:|---:|
-| 1,024 | {{< var spark.cap.mb1024 >}} MB | {{< var spark.cap.u1024 >}} | {{< var a100.cap.u1024 >}} |
-| 4,096 | {{< var spark.cap.mb4096 >}} MB | {{< var spark.cap.u4096 >}} | {{< var a100.cap.u4096 >}} |
-| 16,384 | {{< var spark.cap.mb16384 >}} MB | {{< var spark.cap.u16384 >}} | {{< var a100.cap.u16384 >}} |
-| 32,768 | {{< var spark.cap.mb32768 >}} MB | {{< var spark.cap.u32768 >}} | {{< var a100.cap.u32768 >}} |
+On the {{< var spark.name >}} the weights take {{< var spark.cap.weights_gb >}} GB, a small slice of the machine, and nearly everything else is available for caches. Even so, the number of users drops quickly as conversations grow: every time the context is four times longer, a quarter as many people fit. A single 80 GB GPU of the {{< var a100.name >}} holds {{< var a100.cap.u1024 >}} conversations of 1,024 tokens and only {{< var a100.cap.u32768 >}} of 32,768.
 
-Four times the context means a quarter of the users. The weights hardly matter in this sum. This is a limit on memory only. Whether the GPU can also compute fast enough for that many users is a separate question.
+Two cautions belong with these numbers. They are a ceiling set by memory alone, and say nothing about whether the GPU could compute fast enough to keep that many users happy. And they assume every user fills the whole context, which real traffic does not do. The shape of the result is what matters: the weights hardly figure in it, and the cache decides it.
 
-So the cache that makes one request fast is the thing that limits how many requests fit. Easing that limit means storing fewer keys and values, storing them in fewer bits, or handing out their memory more carefully.
-
-## Run it yourself
-
-```bash
-uv run python code/02-kv-cache/01_naive_loop.py         # the wasted work, counted
-uv run python code/02-kv-cache/02_cache_equivalence.py  # same output with and without
-uv run python code/02-kv-cache/03_latency_benchmark.py  # time per token, real model
-uv run python code/02-kv-cache/04_cache_memory.py       # formula against measurement
-uv run python code/02-kv-cache/05_serving_capacity.py   # users that fit on this machine
-```
-
-The first two run on a CPU in a second. The model they use is in `tiny_gpt.py`, a complete transformer in about a hundred lines.
+So the chapter ends on a tension. The cache that makes each request fast is the very thing that limits how many requests fit. A serving system cannot do without it and cannot afford to be careless with it. Easing that limit comes down to three moves: storing fewer keys and values, storing them in fewer bits, or handing out their memory more carefully.
 
 ## Check yourself
 
@@ -237,13 +255,13 @@ It doubles. The cache is kept separately in every layer, so its size is proporti
 :::
 
 ::: {.callout-note collapse="true" title="Find the flaw: with a cache, a decode step costs the same no matter how long the context is."}
-Almost, but not quite. The new token is still compared with all cached keys, so the attention work grows in step with the context. That work is small next to the rest of the pass, which is why the measured line is nearly flat, and it is why the last row of the table creeps upward on the smaller machine.
+Almost, but not quite. The new token is still compared with all the cached keys, so the attention work grows in step with the context. That work is small next to the rest of the pass, which is why the measured line is nearly flat, and it is why the last row of the table creeps upward on the smaller machine.
 :::
 
 ## What to remember
 
 - Without a cache, every step recomputes keys and values that cannot have changed.
 - They cannot change because a token only looks backward, and its key and value depend on that token alone.
-- The cache stores keys and values, appends one row per token, and gives exactly the same output.
+- The cache stores keys and values, adds one row per token, and gives exactly the same output.
 - It turns the cost of a decode step from the whole context into one token.
-- It costs `2 * L * H_kv * d * S * bytes` per sequence, and that memory decides how many users fit.
+- It costs `2 * L * H_kv * d * S * bytes` for each conversation, and that memory, not the weights, decides how many users fit.

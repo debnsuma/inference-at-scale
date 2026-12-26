@@ -30,7 +30,14 @@ def sections(page: Path) -> list[tuple[str, str]]:
 
 
 def main(site: Path) -> None:
-    pages = sorted(site.glob("*.html"))
+    pages = sorted(p for p in site.glob("*.html") if p.name != "print.html")
+    for page in pages:
+        visible = TAG.sub(" ", re.sub(r"<(script|style|pre).*?</\1>", " ", page.read_text(), flags=re.S))
+        for mark in ("$$", "{{<", ">}}", "?var:", "?@"):
+            if mark in visible:
+                at = visible.index(mark)
+                raise SystemExit(f"{page.name}: unrendered markup near: "
+                                 f"{' '.join(visible[max(0, at - 80):at + 40].split())!r}")
     index = {p.name: sections(p) for p in pages}
     for page in pages:
         html = page.read_text()

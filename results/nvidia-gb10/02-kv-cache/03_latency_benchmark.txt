@@ -1,0 +1,10 @@
+model: Qwen/Qwen3-1.7B
+
+ context     no cache   with cache   speedup    prefill  same text
+     256      28.9 ms      24.2 ms      1.2x    29.0 ms      100%
+    1024      76.2 ms      24.6 ms      3.1x    84.3 ms      100%
+    2048     165.9 ms      25.9 ms      6.4x   162.9 ms      100%
+    4096     377.5 ms      28.4 ms     13.3x   380.1 ms      100%
+    8192     812.3 ms      35.0 ms     23.2x   819.1 ms      100%
+
+Per-token time. Without the cache it climbs with the context. With it, it stays flat.

@@ -48,6 +48,7 @@ h3, .ias-cap { break-after: avoid; }
 .ias-card, .ias-figure, table, .callout, div.sourceCode { box-shadow: 3px 3px 0 var(--ink); }
 .ias-figure { max-width: 92%; }
 .ias-listing { font-size: 7.6pt; overflow: visible; }
+.ias-term pre { font-size: 7.2pt; white-space: pre-wrap; }
 .ias-line { white-space: pre-wrap; min-width: 0; }
 .ias-src { overflow-wrap: anywhere; }
 pre.sourceCode { white-space: pre-wrap; font-size: 8pt; }

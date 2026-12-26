@@ -1,7 +1,7 @@
 # Inference at scale: an introduction {#sec-intro}
 
 ::: lede
-You type a question and words start to appear. Between those two moments a model runs once to read your prompt and then once more for every word it writes. Everything in this book follows from that.
+You type a question and words start to appear. Between those two moments a model runs once to read your prompt, and then once more for every word it writes. Almost everything that makes serving a language model hard, and almost every trick that makes it fast, follows from that one fact.
 :::
 
 ::: {#fig-stream}
@@ -10,11 +10,21 @@ You type a question and words start to appear. Between those two moments a model
 The whole idea in one picture. The prompt is read once. The answer is written one token at a time, and each new token is fed back in to predict the next.
 :::
 
+## A model that writes one piece at a time
+
+It is natural to imagine that a language model reads a question, thinks, and then produces an answer, the way a person might draft a reply. That is not what happens inside. A language model can do exactly one thing: given some text, it estimates what should come next. Everything else is built by asking it to do that one thing again and again.
+
+"What comes next" is not a whole sentence, and often not even a whole word. Text is first cut into **tokens**. A token is a common word, or a piece of a longer or rarer word, or a punctuation mark. The model has a fixed list of all the tokens it knows, called its **vocabulary**, with [V]{.dV} entries. For the model used in this book [V]{.dV} is about 150,000.
+
+When the model is handed some text, its output is not a token. It is a score for *every* token in the vocabulary: [V]{.dV} numbers, which say how well each token would fit as the next one. These scores are called **logits**. Turning them into probabilities gives something like "*blue* 62%, *red* 3%, *because* 1%," and so on down the list. One token is then picked from that list. The simplest rule, used throughout this chapter, is to take the most likely one, which is called **greedy** decoding. Chat applications usually pick with some randomness instead, so that the same question does not always produce the same answer, but the machinery underneath is identical.
+
+Now comes the step that shapes everything else. The token that was picked is glued onto the end of the text, and the model is asked the same question again: given all of this, what comes next? The answer you read on screen is that single act of prediction, repeated once for every token. A model that works this way is called **autoregressive**: each thing it produces becomes part of the input for the next.
+
+It helps to picture a friend who finishes your sentences, but who can only ever offer one word, and who insists on rereading the whole conversation before offering each one. Such a friend can say anything, given enough turns. The cost of asking is another matter, and that cost is what this book is about.
+
 ## One request, start to finish
 
-A language model does not write an answer. It writes one token, a word or a piece of a word, and then it is asked again. The answer you read is that single step repeated.
-
-@fig-journey shows the whole journey beside the code that performs it.
+Here is the full journey of one request, with the code that carries it out beside it. The code is the script you are about to run. Each numbered block in the diagram is linked to the lines that implement it.
 
 ::: {#fig-journey .column-page-right}
 {{< include _generated/panel_journey.html >}}
@@ -22,22 +32,30 @@ A language model does not write an answer. It writes one token, a word or a piec
 One request from prompt to answer, and the loop that carries it out.
 :::
 
-1. **Tokenize.** The prompt is cut into tokens and each becomes a number. The prompt here is {{< var spark.ch1.prompt_tokens >}} tokens long.
-2. **Prefill.** All of those tokens go through the model in a single pass. The model produces one row of scores per token, and only the last row is needed: it says which token should come next.
-3. **Pick the next token.** The simplest rule is to take the most likely one.
-4. **Show it.** The token is turned back into text and sent to the user straight away. This is why answers stream.
-5. **Decode.** The new token goes back into the model, which predicts the one after it. Steps 3 to 5 repeat until the model produces a stop token.
+Take the blocks in order.
 
-Two words from that list are used on every page that follows. **Prefill** is the single pass over the prompt. **Decode** is the loop that writes the answer, one token per pass.
+1. **Tokenize.** The prompt is cut into tokens and each token is replaced by its position in the vocabulary, a plain integer. From this point on the model sees numbers, not letters. The prompt used here becomes {{< var spark.ch1.prompt_tokens >}} tokens once the chat formatting is added around the question.
+2. **Prefill.** All of those tokens go through the model together, in a single pass. The model produces one row of scores for every token position, because that is how it is built, but only the last row answers the question we care about: what follows the whole prompt? This first pass has a name, **prefill**, because besides producing the first prediction it fills a store of intermediate results that later steps will reuse. The next chapter is about that store.
+3. **Pick the next token.** The script takes the highest score in the last row.
+4. **Show it.** The token is turned back into text and printed immediately. Nothing stops us from sending a token to the user the moment it exists, and this is why answers appear to be typed out. Streaming is not a visual effect. It is the natural shape of the computation.
+5. **Decode.** The new token goes back into the model, which predicts the one after it. Steps 3 to 5 repeat until the model produces a special token that means "I am finished," or until a length limit is reached.
+
+Two words from this list will be used on every page that follows. **Prefill** is the single pass over the prompt. **Decode** is the loop that writes the answer, one token for each pass through the model.
+
+Now run it. The first time, the model is downloaded, which takes a minute or two.
+
+{{< include _generated/out_first_generation.html >}}
+
+The answer arrives a few characters at a time, and then the script reports how long things took. Those timings are the subject of the next section.
 
 ## What the user feels
 
-Someone waiting for an answer notices two things: how long before anything appears, and how fast the text flows after that. Each has a name.
+Suppose you are the person who asked the question. You do not experience "the model ran for a second." You experience two separate things. First there is a pause in which nothing happens. Then text begins to flow, at some pace. A short pause followed by a slow trickle feels very different from a long pause followed by a burst, even when both take the same total time. So the speed of a language model is described with two numbers, not one.
 
-- **Time to first token (TTFT)** is the wait before the first token. It is mostly prefill.
-- **Time per output token (TPOT)** is the gap between tokens after that. It is one decode step.
+- **Time to first token (TTFT)** is the pause before the first token appears. It is the time for prefill, plus any time the request spent waiting in line.
+- **Time per output token (TPOT)** is the gap between one token and the next once the text is flowing. It is the time of one decode step.
 
-@fig-timeline is a real answer of {{< var spark.ch1.output_tokens >}} tokens, measured token by token.
+The run above was timed token by token. @fig-timeline lays those measurements end to end.
 
 ::: {#fig-timeline}
 {{< include _generated/fig_timeline.html >}}
@@ -45,21 +63,27 @@ Someone waiting for an answer notices two things: how long before anything appea
 Every pass of one answer, laid end to end. The dark block produces the first token. Each lighter block produces one more, and the last one produces the stop token. Measured on the {{< var spark.name >}}.
 :::
 
-The first token took {{< var spark.ch1.ttft >}} ms and each later one about {{< var spark.ch1.tpot >}} ms, which is {{< var spark.ch1.tps >}} tokens per second. The whole answer took {{< var spark.ch1.total >}} ms. The total follows a simple rule:
+The first token took {{< var spark.ch1.ttft >}} ms. After that the model produced a token about every {{< var spark.ch1.tpot >}} ms, which is {{< var spark.ch1.tps >}} tokens per second, and the whole answer of {{< var spark.ch1.output_tokens >}} tokens took {{< var spark.ch1.total >}} ms. A person reads perhaps five to ten tokens per second, so at this pace the text arrives faster than it can be read.
+
+The total time follows a simple rule:
 
 $$\text{time for an answer} = \text{TTFT} + (\text{output tokens} - 1) * \text{TPOT}$$
 
-A short prompt with a long answer is dominated by the second term. A long document with a one-line answer is dominated by the first.
+This small formula explains why different uses of the same model feel so different. Ask for a long essay and the second term takes over: at the pace measured above, a 500-token answer would take about {{< var spark.ch1.long_s >}} seconds, and nearly all of it is decode. Paste in a long report and ask for a one-word verdict, and the first term is all that matters. Which of the two numbers deserves attention depends entirely on what the model is being used for, and a system tuned for one can be poor at the other.
 
 ::: {.callout-note title="Timing a GPU correctly"}
-A call to the GPU returns before the work is done. To time it, wait for the GPU to finish before reading the clock, on both sides of the block. Every measurement in this book goes through this helper.
+There is a trap in measuring any of this. A call to the GPU returns as soon as the work has been *queued*, not when it is done. A clock read straight after the call would report almost nothing. To time GPU work, wait for the GPU to finish before reading the clock, at the start of the timed block and again at the end. Every measurement in this book goes through this helper, which does exactly that.
 
 {{< include _generated/code_timer.html >}}
 :::
 
 ## Two workloads in one request
 
-Prefill and decode use the same model and the same GPU, but they behave like two different jobs. To see it, grow the prompt and time both.
+In the run above, prefill handled {{< var spark.ch1.prompt_tokens >}} tokens in {{< var spark.ch1.ttft >}} ms, while each decode step handled a single token in almost the same time. That is odd. If one token costs about as much as twenty-two, what does a pass through the model really cost?
+
+The way to find out is to make the prompt much longer and time both phases again.
+
+{{< include _generated/out_prefill_decode.html >}}
 
 ::: {#fig-prefill-decode}
 {{< include _generated/fig_prefill_vs_decode.html >}}
@@ -67,28 +91,21 @@ Prefill and decode use the same model and the same GPU, but they behave like two
 Prefill time grows with the prompt. The time of one decode step barely moves. Measured on the {{< var spark.name >}}.
 :::
 
-| Prompt tokens | Prefill | Prefill speed | One decode step | Decode speed |
-|---:|---:|---:|---:|---:|
-| 128 | {{< var spark.pf.p128.ms >}} ms | {{< var spark.pf.p128.rate >}} tokens/s | {{< var spark.pf.p128.decode_ms >}} ms | {{< var spark.pf.p128.decode_rate >}} tokens/s |
-| 512 | {{< var spark.pf.p512.ms >}} ms | {{< var spark.pf.p512.rate >}} tokens/s | {{< var spark.pf.p512.decode_ms >}} ms | {{< var spark.pf.p512.decode_rate >}} tokens/s |
-| 2,048 | {{< var spark.pf.p2048.ms >}} ms | {{< var spark.pf.p2048.rate >}} tokens/s | {{< var spark.pf.p2048.decode_ms >}} ms | {{< var spark.pf.p2048.decode_rate >}} tokens/s |
-| 8,192 | {{< var spark.pf.p8192.ms >}} ms | {{< var spark.pf.p8192.rate >}} tokens/s | {{< var spark.pf.p8192.decode_ms >}} ms | {{< var spark.pf.p8192.decode_rate >}} tokens/s |
+Look at the two "rate" columns of the output. During prefill the model gets through thousands of tokens every second. During decode it produces a few dozen. It is the same model on the same GPU, and the difference is a factor of several hundred. Prefill and decode are best thought of as two different workloads that happen to share a model.
 
-The model reads thousands of tokens per second and writes a few dozen. The reason is in how the work can be arranged.
+The reason is in how the work can be arranged.
 
-- **Prefill is parallel.** Every prompt token is known in advance, so the GPU works on all of them at once. A GPU is built for exactly this.
-- **Decode is sequential.** Token 10 cannot be computed before token 9 exists. Each pass handles a single token, and most of the GPU sits idle while it does.
+**Prefill is parallel.** Every token of the prompt is known before the pass begins. A GPU is a machine for doing the same arithmetic on a great many numbers at once, so it processes all the prompt tokens side by side. Giving it 512 tokens instead of 128 does not take four times as long, because for small inputs most of the GPU was sitting idle anyway. Only when the prompt is long enough to keep the whole GPU busy does the time start to grow in step with the length, which is what the last rows of the output show.
 
-Notice also what did not happen: a decode step with 8,192 tokens of context costs about the same as one with 128. That is not obvious, and it is not free. It is the work of the KV cache, the subject of @sec-kv.
+**Decode is sequential.** Token ten cannot be computed until token nine exists, because token nine is part of its input. No amount of hardware changes that. So each decode pass carries one token through the model, and for that one token the GPU still has to walk through every layer and touch every one of the model's weights, {{< var spark.ch1.weights_gb >}} GB of them here. There is very little arithmetic to do for a single token, so the pass is dominated by fixed costs: moving weights out of memory, and the bookkeeping of launching thousands of small operations one after another. A GPU doing decode for one user is a very large engine idling.
+
+That idle capacity is the opening that serving systems exploit. If decoding for one user leaves most of the GPU unused, then decoding for many users in the same pass costs little extra time. Much of inference at scale is about filling that spare capacity without making any single user wait.
+
+Before moving on, notice something that did *not* happen. A decode step with 8,192 tokens of context cost nearly the same as one with 128. The model has to take the whole context into account to choose the next token, so why is a step not sixty times slower when the context is sixty times longer? It would be, if nothing were done about it. The reason it is not is called the KV cache, and @sec-kv takes it apart.
 
 ## What changes at scale
 
-One user and one GPU is the easy case. Serving many people adds four pressures, and they pull against each other.
-
-- **Latency.** Each user wants a low TTFT and a low TPOT.
-- **Throughput.** The operator wants as many tokens per second from each GPU as possible, summed over all users.
-- **Memory.** Every conversation in progress holds memory on the GPU, and that memory runs out before compute does.
-- **Cost.** A GPU costs the same per hour whether it serves one user or a hundred.
+With one user and one GPU, the only question is how fast the model runs. Put the same model behind a service used by thousands of people and four pressures appear, each pulling in its own direction.
 
 ::: {#fig-pressures}
 {{< include _generated/fig_pressures.html >}}
@@ -96,18 +113,19 @@ One user and one GPU is the easy case. Serving many people adds four pressures, 
 Four pressures on one GPU. Improving one usually costs another.
 :::
 
-Serving more users at once raises throughput and lowers cost, but each user waits a little longer and holds memory the whole time. Inference at scale is the craft of trading these against each other with open eyes.
+- **Latency.** Each user wants a short TTFT and a short TPOT. From where they sit, nothing else exists.
+- **Throughput.** The operator wants as many tokens per second out of each GPU as possible, added up over everyone using it. Throughput is what the service as a whole can deliver.
+- **Memory.** Every conversation in progress holds memory on the GPU for as long as it lasts. As the next chapter shows, this memory usually runs out long before the GPU's computing power does.
+- **Cost.** A GPU costs the same for every hour it is switched on, whether it is serving one person or five hundred. The more useful work each hour produces, the cheaper each answer becomes.
 
-## Run it yourself
+These goals collide. Serving many users in the same pass raises throughput and lowers the cost of each answer, but each of those users now shares the GPU with the others, so their tokens arrive a little more slowly, and all of their conversations hold memory at the same time. Push throughput too hard and latency suffers. Protect latency too carefully and expensive hardware sits idle.
 
-```bash
-uv run python code/01-introduction/01_first_generation.py
-uv run python code/01-introduction/02_prefill_vs_decode.py
-```
+There is no setting that wins on all four. Inference at scale is the practice of deciding, for a particular product, how much of one to give up for another, and then building a system that makes that trade on purpose instead of by accident. The measurements in this chapter are the raw material for those decisions: what a pass costs, how prefill differs from decode, and how much of the GPU a single user leaves unused.
 
 ## What to remember
 
-- An answer is one prediction repeated: read the prompt once, then write one token per pass.
-- Prefill reads the prompt in parallel. Decode writes sequentially. Same model, very different speeds.
-- TTFT is the wait for the first token. TPOT is the gap between the rest.
-- At scale, latency, throughput, memory and cost pull against each other.
+- A language model predicts one token at a time. An answer is that single prediction repeated, with each new token fed back in.
+- Prefill reads the whole prompt in one parallel pass. Decode writes the answer sequentially, one token for each pass. The same model is hundreds of times faster at the first than at the second.
+- TTFT is the wait for the first token and is mostly prefill. TPOT is the gap between later tokens and is one decode step.
+- A decode step for one user leaves most of the GPU idle, which is why serving many users together is possible at all.
+- At scale, latency, throughput, memory and cost pull against each other, and every design is a choice among them.

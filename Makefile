@@ -17,15 +17,15 @@ lint:
 	uv run ruff check .
 
 ch1:
-	uv run python $(CH1)/01_first_generation.py
-	uv run python $(CH1)/02_prefill_vs_decode.py
+	uv run python -m ias.run $(CH1)/01_first_generation.py
+	uv run python -m ias.run $(CH1)/02_prefill_vs_decode.py
 
 ch2:
-	uv run python $(CH2)/01_naive_loop.py
-	uv run python $(CH2)/02_cache_equivalence.py
-	uv run python $(CH2)/03_latency_benchmark.py
-	uv run python $(CH2)/04_cache_memory.py
-	uv run python $(CH2)/05_serving_capacity.py
+	uv run python -m ias.run $(CH2)/01_naive_loop.py
+	uv run python -m ias.run $(CH2)/02_cache_equivalence.py
+	uv run python -m ias.run $(CH2)/03_latency_benchmark.py
+	uv run python -m ias.run $(CH2)/04_cache_memory.py
+	uv run python -m ias.run $(CH2)/05_serving_capacity.py
 
 run: check ch1 ch2
 

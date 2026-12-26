@@ -1,0 +1,7 @@
+model:  Qwen/Qwen3-1.7B
+prompt: In two sentences, why is the sky blue?  (22 tokens)
+answer: The sky appears blue because molecules in the Earth's atmosphere scatter shorter wavelengths of light, such as blue, more efficiently than longer wavelengths. This scattering, known as Rayleigh scattering, makes the sky appear blue to our eyes.
+
+time to first token:      34.1 ms   (prefill of 22 tokens)
+time per output token:    29.6 ms   (34 tokens per second)
+whole answer:           1364.5 ms   for 45 tokens

@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 
 from bookkit import charts, figures
-from bookkit.listing import listing, panel
+from bookkit.listing import listing, panel, terminal
 from bookkit.svg import Fig
 from bookkit.theme import page_head
 
@@ -49,7 +49,9 @@ def variables() -> dict:
             "torch": env["torch"].split("+")[0], "transformers": env["transformers"],
             "ch1": {"ttft": ms(first["ttft_ms"]), "tpot": ms(first["tpot_ms"]),
                     "tps": f"{1000 / first['tpot_ms']:.0f}", "prompt_tokens": first["prompt_tokens"],
-                    "output_tokens": first["output_tokens"], "total": ms(sum(first["token_ms"]))},
+                    "output_tokens": first["output_tokens"], "total": ms(sum(first["token_ms"])),
+                    "long_s": f"{(first['ttft_ms'] + 499 * first['tpot_ms']) / 1000:.0f}",
+                    "weights_gb": f"{cap['weights_bytes'] / 2**30:.1f}"},
             "pf": {f"p{r['prompt_tokens']}": {
                 "ms": ms(r["prefill_ms"]), "decode_ms": ms(r["decode_ms"]),
                 "rate": f"{r['prompt_tokens'] / r['prefill_ms'] * 1000:,.0f}",
@@ -158,11 +160,30 @@ PANELS = {
                      3: ["torch.cat"], 4: ["model(nxt, cache)"]}, "code-wide"),
 }
 
+OUTPUTS = {
+    "first_generation": (PRIMARY, "01-introduction", "01_first_generation"),
+    "prefill_decode": (PRIMARY, "01-introduction", "02_prefill_vs_decode"),
+    "naive_loop": (PRIMARY, "02-kv-cache", "01_naive_loop"),
+    "equivalence": (PRIMARY, "02-kv-cache", "02_cache_equivalence"),
+    "latency": (PRIMARY, "02-kv-cache", "03_latency_benchmark"),
+    "memory": (PRIMARY, "02-kv-cache", "04_cache_memory", ("model:", "Every new token adds")),
+    "capacity": (PRIMARY, "02-kv-cache", "05_serving_capacity"),
+}
+
 LISTINGS = {
     "formula_bytes": ("code/02-kv-cache/tiny_gpt.py", "formula_bytes"),
     "measure_cache": ("code/02-kv-cache/04_cache_memory.py", ("for S in [", "assert measured")),
     "timer": ("ias/__init__.py", ("class timer:", "self.ms = ")),
 }
+
+
+def output(machine: str, chapter: str, script: str, clip=None, args: str = "") -> str:
+    """The saved output of one script on one machine, as a terminal card."""
+    path = ROOT / "results" / MACHINES[machine][0] / chapter / f"{script}.txt"
+    if not path.exists():
+        raise SystemExit(f"missing output {path.relative_to(ROOT)}: run `make run` on that machine")
+    command = f"uv run python code/{chapter}/{script}.py{args}"
+    return terminal(command, path.read_text(), f"on the {MACHINES[machine][1]}", clip)
 
 
 def raw(html: str) -> str:
@@ -181,6 +202,8 @@ def main() -> None:
         (GEN / f"fig_{name}.html").write_text(raw(f'<div class="ias-figure">{fig.inline()}</div>'))
     for name, (fig, path, scope, steps, layout) in PANELS.items():
         (GEN / f"panel_{name}.html").write_text(raw(panel(figs[fig].inline(), path, scope, steps, layout)))
+    for name, spec in OUTPUTS.items():
+        (GEN / f"out_{name}.html").write_text(raw(output(*spec)))
     for name, (path, scope) in LISTINGS.items():
         (GEN / f"code_{name}.html").write_text(raw(listing(path, scope)))
     (GEN / "head.html").write_text(page_head())

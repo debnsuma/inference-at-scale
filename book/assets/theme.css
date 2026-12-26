@@ -76,7 +76,10 @@ figure.quarto-float figcaption .quarto-float-caption-label, .quarto-float-captio
 .ias-hint { font-family: var(--font-mono); font-size: 0.75rem; color: var(--ink); text-align: left; border-left: 3px solid var(--accent); padding-left: 0.7rem; margin: 0 0 0.9rem; }
 .t-kw { color: var(--syn-kw); font-weight: 600; } .t-fn { color: var(--syn-fn); } .t-str { color: var(--syn-str); }
 .t-num { color: var(--syn-num); } .t-com { color: var(--syn-com); font-style: italic; } .t-self { color: var(--syn-self); }
-.ias-code { margin: 0.4rem 6px 1.6rem 0; }
+.ias-code, .ias-term { margin: 0.4rem 6px 1.6rem 0; }
+.ias-term pre { margin: 0; padding: 0.8rem 1rem; font-family: var(--font-mono); font-size: 0.76rem; line-height: 1.6; background: var(--surface); color: var(--ink); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 0; }
+.ias-term .ias-cap span:first-child { color: var(--cached); }
+.ias-term .ias-scope { color: var(--bg); }
 .ias-panel .ias-code { margin: 0; }
 
 /* Figure blocks that link to code. */

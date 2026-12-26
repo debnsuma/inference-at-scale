@@ -1,0 +1,16 @@
+model: Qwen/Qwen3-1.7B   L=28  H=16  H_kv=8  d=128
+
+ tokens S     measured      formula   shape of one layer's K
+      256      28.0 MB      28.0 MB   (1, 8, 256, 128)
+     1024     112.0 MB     112.0 MB   (1, 8, 1024, 128)
+     4096     448.0 MB     448.0 MB   (1, 8, 4096, 128)
+     8192     896.0 MB     896.0 MB   (1, 8, 8192, 128)
+
+Every new token adds 112 KB to the cache of one sequence.
+
+model             per token  8K context  full context
+GPT-2 small           36 KB     0.04 GB       0.04 GB
+Qwen3-1.7B           112 KB     0.88 GB       3.50 GB
+Qwen3-4B             144 KB     1.12 GB       4.50 GB
+Llama 3.1 8B         128 KB     1.00 GB      16.00 GB
+Llama 3.3 70B        320 KB     2.50 GB      40.00 GB
