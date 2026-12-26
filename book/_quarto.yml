@@ -25,6 +25,7 @@ book:
     - 07-scheduling.qmd
     - 08-speculative-decoding.qmd
     - 09-attention-kernels.qmd
+    - 10-prefix-reuse.qmd
     - 11-prefill-decode-split.qmd
     - 12-multi-gpu-serving.qmd
     - 14-smaller-weights.qmd

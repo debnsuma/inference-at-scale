@@ -1,0 +1,294 @@
+# Reusing prefixes across many requests {#sec-prefix-reuse}
+
+::: lede
+Most prompts a server receives begin with words it has already read: the same instructions, the same examples, the same conversation as a minute ago. The keys and values of those words are sitting in memory, or were until recently. This chapter is about finding them among thousands of cached sequences, deciding which ones to keep when memory is short, and serving requests in an order that makes the cache worth having.
+:::
+
+## The same words, again and again
+
+Before a model can write the first token of an answer, it has to read the whole prompt. @sec-intro called that pass prefill and measured it: on the {{< var spark.name >}} a prompt of 8,192 tokens takes {{< var spark.pf.p8192.ms >}} ms to read, and a user sees nothing during that time. For a long prompt, prefill is the time to the first token.
+
+Now look at what real prompts are made of. An assistant is given a page of instructions before every conversation. A chat sends the entire conversation so far with each new message, because the model itself remembers nothing between requests. A classifier puts the same thirty worked examples in front of every item it is asked to label. A question-answering service pastes in documents it has looked up. In all of these, most of the prompt is text the server has processed before, often a few seconds earlier, on behalf of somebody else.
+
+@sec-kv showed why that matters. A token's key and value are computed from that token and the tokens before it, and from nothing after it. So if two prompts agree on their first thousand tokens, the keys and values of those thousand tokens are the same numbers in both. A server that kept them the first time can skip that part of the prefill the second time. The shared beginning is called a **prefix**, finding one in the cache is a **hit**, and the number of tokens found is the **hit length**.
+
+The chapter on managing cache memory built the mechanism for two requests: blocks of cache that several sequences may point at, a count of readers on each block, and a first small tree for looking a prompt up. A serving system needs the same idea at a different size. There are thousands of cached sequences, not two. Memory runs out, so something has to be forgotten, and the choice must not pull rows from under a request that is using them. Requests wait in a queue, and it turns out that the order in which they are served decides whether the cache helps at all. This chapter takes those three problems in turn, measures each on a real model, and ends with the kind of prompt where reuse stops working.
+
+One number will be used throughout. The **hit rate** of a run is the share of all prompt tokens that were found in the cache:
+
+$$\text{hit rate} = \frac{\text{prompt tokens found in the cache}}{\text{prompt tokens received}}$$
+
+A token that is found needs no prefill, so the hit rate is also the share of prefill work the cache removed.
+
+## A tree whose nodes own keys and values
+
+The index used here is a **radix tree** over token ids. Every cached sequence is a walk from the root. Each node holds a run of tokens, and two sequences that begin alike share the nodes of that beginning. The earlier chapter used such a tree only to count matching tokens. Here every node also owns the rows of $K$ and $V$ that the model computed for its tokens, in every layer, along with two small counters that will matter when memory runs short.
+
+{{< include _generated/code_c10_node.html >}}
+
+The first script uses the tree on token ids alone, with no model and no tensors, so that the bookkeeping can be seen by itself. It stores three short sequences.
+
+{{< include _generated/out_c10_tree.html >}}
+
+The three sequences have {{< var c10.tree.text >}} tokens between them and the tree stores {{< var c10.tree.stored >}}. The run `1 2 3` is held once although all three sequences begin with it, and `4 5 6` is held once for the two that continue that way. With real keys and values on the nodes, that difference is memory: every token row that is not stored twice is {{< var c10.spark.hit.kb >}} KB saved on the model used in this book.
+
+Looking a prompt up is a walk. Start at the root. If the root has a child whose run begins with the prompt's first token, step into it and compare the run with the prompt token by token. If the whole run matches, look among that node's children for one that begins with the next token of the prompt, and continue. Stop when the prompt ends, when no child fits, or when the prompt and a run disagree.
+
+{{< include _generated/code_c10_walk.html >}}
+
+The walk returns the nodes it passed and the number of tokens that matched, which is the hit length, exact to the token. The last node may have been matched only part of the way along its run. When that happens the node is **split**: it keeps the tokens that matched, and a new child takes the rest, together with whatever hung below.
+
+{{< include _generated/code_c10_split.html >}}
+
+Splitting a node means cutting its tensors too. Rows 0 to $n$ of every layer's $K$ and $V$ stay, and the remaining rows move to the new child. This is safe for the reason the whole chapter rests on: the rows of the first $n$ tokens do not depend on what follows them, so they are correct for any sequence that begins with those tokens. Each half takes a private copy of its rows, so that the tail can later be forgotten and its memory really returned while the head stays.
+
+The earlier chapter described a second kind of index, a hash for every full block of cache that folds in the hash of the block before it. The script looks the same prompt up both ways.
+
+::: {#fig-c10-lookup}
+{{< include _generated/fig_c10_lookup.html >}}
+
+One prompt, looked up in an index of block hashes with {{< var c10.tree.block >}} tokens to a block, and in the radix tree.
+:::
+
+The hashes find {{< var c10.tree.by_hash >}} tokens and the tree finds {{< var c10.tree.by_tree >}}. A block hash can only say that a whole block is equal, so its match ends at the last block boundary before the first difference. The tree's match ends at the difference itself. On long prompts the gap is at most one block and is rarely important. The tree earns its place in this chapter for another reason: it is a structure that can answer the two questions a busy server keeps asking. Which cached rows can be forgotten without breaking anything? And of all the requests now waiting, which one would find the most in the cache?
+
+## Forgetting safely
+
+A cache that only grows will fill the GPU. So the tree is given a **budget**, a number of token rows it may hold, and when it goes over, something is **evicted**: removed from the tree, its memory released. Three rules decide what.
+
+**Only a leaf may go.** A leaf is a node with nothing below it. An inner node is the beginning of every sequence stored beneath it, and those rows below are valid only after that exact beginning. Remove the beginning and everything under it becomes unreachable. So forgetting always works from the ends of sequences back towards the root. When all the children of a node are gone it becomes a leaf itself, and may go next.
+
+**The least recently used leaf goes first.** The tree keeps a clock that advances by one with every lookup, and a lookup stamps each node it walks through with the current time. A leaf with an old stamp belongs to a sequence nobody has asked for in a while. Because a walk stamps the whole path, a shared prefix is refreshed every time any of the sequences below it is used, which is exactly the protection it deserves.
+
+**A node that is being read is never evicted.** A request that found a prefix is going to compute new rows and hang them below it. If the prefix vanished in the meantime there would be nowhere to hang them. So the request **pins** its path, which adds one to the reader count of every node on it, and unpins it when it is finished. Eviction skips any leaf whose count is not zero. This is the reference count of the earlier chapter, moved from blocks to tree nodes.
+
+{{< include _generated/code_c10_evict.html >}}
+
+The second half of the script's output shows all three rules at once. A request is reading the sequence that ends in `9 9`, and the budget is cut to {{< var c10.tree.after >}} tokens.
+
+::: {#fig-c10-tree}
+{{< include _generated/fig_c10_tree.html >}}
+
+The tree the script printed, before and after it was made to shrink. Reading from the dot to the end of any branch spells one stored sequence.
+:::
+
+Two leaves were evicted, the older one first, and the tree stopped shrinking at {{< var c10.tree.after >}} tokens although more could have gone by age alone: what is left is the pinned path. Had the budget been smaller still, the tree would have stayed over budget until the request finished and unpinned. A budget is a target that pinned rows may briefly exceed, and a real server leaves headroom for that.
+
+## Serving one request from the tree
+
+With lookup, pinning and eviction in hand, answering a request is six steps. @fig-c10-serve draws them for the small prompt of the previous section, with the rows of $K$ drawn one per token, so that the heights add up.
+
+::: {#fig-c10-serve .column-page-right}
+{{< include _generated/panel_c10_serve.html >}}
+
+One request served from the tree. Seven of its ten tokens are found on a path of three nodes. Only the last three go through the model, and their rows become a new leaf. $V$ is handled exactly as $K$ is.
+:::
+
+1. **Find the longest cached prefix.** `match` walks the tree and splits the last node if the match ends inside it. Here the prompt agrees with a stored sequence up to the first `9`, so the node `9 9` is cut in two and the path ends after 7 tokens.
+2. **Pin the path.** From now until the request is finished, these nodes cannot be evicted.
+3. **Join the rows.** Each node on the path holds the rows of its own tokens. Laid end to end they are exactly the cache the model would have built by reading those 7 tokens itself.
+4. **Prefill the rest.** The model is handed the remaining tokens together with the joined rows. It computes [S]{.dS} minus 7 rows where it would have computed [S]{.dS}.
+5. **Make room.** The new rows have to fit in the budget, so old leaves are evicted first if needed. The pinned path is safe.
+6. **Keep what was computed.** The new rows are hung below the path as a leaf, ready for the next request that begins this way. Then the path is unpinned.
+
+Two details in the code are easy to miss. The first is the line `reuse = min(hit, len(prompt) - 1)`. Even when the entire prompt is found in the tree, the last token is run through the model again, because the server needs the model's output at that position to choose the first token of the answer, and outputs are not what the cache stores. A full hit therefore costs one decode step, not nothing.
+
+The second is step 3. Joining rows here is a copy: the rows of several nodes are written into one new tensor. With the block tables of the chapter on managing cache memory, the same step is a list of block numbers and copies nothing. The copy keeps this chapter's code short, and its cost is measured below so that it is not hidden.
+
+A cache must never change an answer. The tests of this chapter run a small model through a conversation of several turns, once from the tree and once from scratch, and check that the chosen tokens are identical and that the rows gathered from the tree equal the rows of a full prefill. They also check that a tree with a tiny budget gives the same answers as one with unlimited room. A small budget may cost time. It may not cost correctness.
+
+## How much a hit saves
+
+How much time does a hit of a given length save? The work of a prefill pass is, to a good approximation, proportional to the number of tokens that go through the model. That holds for attention too: every token that is computed is compared with all the keys before it, cached or not, so skipping a token skips its whole row of comparisons. A first guess is therefore
+
+$$\text{time to first token} \approx \text{fixed cost} + \text{cost per token} * (\dS - \text{hit length})$$
+
+The next script checks this on `{{< var model >}}`. It takes one prompt of {{< var c10.spark.hit.prompt >}} tokens and answers it six times, each time with a different share of the prompt already in the tree. The prompt is made of random token ids. That would be a poor choice for judging what a model says, but time and memory depend on the shapes of the tensors and not on their meaning, and random ids guarantee that nothing matches by accident.
+
+{{< include _generated/out_c10_hit_length.html >}}
+
+::: {#fig-c10-hit}
+{{< include _generated/fig_c10_hit_length.html >}}
+
+Time to the first token of one prompt, by how much of it was found in the tree. Measured on the {{< var spark.name >}}.
+:::
+
+Start at the right-hand end. With the whole prompt cached, the first token arrives after {{< var c10.spark.hit.full >}} ms where it took {{< var c10.spark.hit.none >}} ms with nothing cached: {{< var c10.spark.hit.gain >}} times sooner. That {{< var c10.spark.hit.full >}} ms is one pass over a single token, plus {{< var c10.spark.hit.find_ms >}} ms to walk {{< var c10.spark.hit.prompt >}} tokens of the tree and copy their rows into one cache. The first token chosen is the same every time, as it must be.
+
+The left-hand end does not behave as the formula says. With an eighth of the prompt cached, 512 fewer tokens go through the model, and the first token arrives after {{< var c10.spark.hit.c512.ms >}} ms, which is later than with nothing cached at all. A quarter cached brings it to {{< var c10.spark.hit.c1024.ms >}} ms, about where it started. Only from a half onwards does the time fall in step with the tokens computed.
+
+The skipped tokens really were skipped. The reason lies in how attention is run. When a whole prompt goes through the model, attention is square: [S]{.dS} rows of queries against [S]{.dS} rows of keys, with the causal pattern of @sec-kv. That shape is so common that the library used here has a fast kernel for it. The kernel is told only that the pattern is causal and never builds a mask. A pass over the rest of a prompt, behind cached rows, has another shape: fewer queries than keys. For that shape the library writes the mask out in full and hands it to a general kernel that accepts one.
+
+The last two lines of the output time a single attention call each way, outside the model. The square call over all {{< var c10.spark.hit.prompt >}} rows takes {{< var c10.spark.hit.kernel_whole >}} ms. The call over the last {{< var c10.spark.hit.kernel_rows >}} rows compares three quarters as many pairs and takes {{< var c10.spark.hit.kernel_rest >}} ms, {{< var c10.spark.hit.kernel_ratio >}} times as long. The model makes that call in each of its {{< var c10.spark.hit.layers >}} layers. Against what three quarters of the fast call would have cost, that is about {{< var c10.spark.hit.kernel_extra >}} ms extra, roughly everything that skipping a quarter of the tokens had saved.
+
+There are two lessons in this. The first is that a hit is not automatically a saving: what it is worth has to be measured on the engine that serves it. The slow path here belongs to a general-purpose kernel, not to prefix reuse. An engine built for serving writes its attention kernels for exactly this shape, new rows behind cached ones, because every decode step and every reused prefix has it. The second is that the formula holds where it matters. The hits worth having are long ones. In the workloads replayed below a hit covers most of a prompt, not an eighth of it, and at that end of the chart the time falls as the formula says.
+
+| Tokens cached | Tokens computed | {{< var spark.name >}} | {{< var a100.name >}} |
+|---:|---:|---:|---:|
+| 0 | {{< var c10.spark.hit.c0.computed >}} | {{< var c10.spark.hit.c0.ms >}} ms | {{< var c10.a100.hit.c0.ms >}} ms |
+| 512 | {{< var c10.spark.hit.c512.computed >}} | {{< var c10.spark.hit.c512.ms >}} ms | {{< var c10.a100.hit.c512.ms >}} ms |
+| 1,024 | {{< var c10.spark.hit.c1024.computed >}} | {{< var c10.spark.hit.c1024.ms >}} ms | {{< var c10.a100.hit.c1024.ms >}} ms |
+| 2,048 | {{< var c10.spark.hit.c2048.computed >}} | {{< var c10.spark.hit.c2048.ms >}} ms | {{< var c10.a100.hit.c2048.ms >}} ms |
+| 3,072 | {{< var c10.spark.hit.c3072.computed >}} | {{< var c10.spark.hit.c3072.ms >}} ms | {{< var c10.a100.hit.c3072.ms >}} ms |
+| 4,096 | {{< var c10.spark.hit.c4096.computed >}} | {{< var c10.spark.hit.c4096.ms >}} ms | {{< var c10.a100.hit.c4096.ms >}} ms |
+
+The line about memory is the price. Every cached token row costs {{< var c10.spark.hit.kb >}} KB, the figure @sec-kv derived for this model, so keeping this one prompt for reuse holds {{< var c10.spark.hit.prompt_mb >}} MB. That memory buys nothing unless another request with the same beginning arrives before the rows are evicted. Whether it does is not a property of the cache. It is a property of the traffic and, as the next section shows, of the order in which the server chooses to work.
+
+## The order of service decides what the cache is worth
+
+Take the smallest example that shows the problem. Six requests are waiting. Three begin with one prefix of {{< var c10.tiny.prefix >}} tokens, call it A, and three with another, B. Each adds two tokens of its own. They arrived alternately: A1, B1, A2, B2, A3, B3. The cache has room for {{< var c10.tiny.budget >}} tokens, which is one prefix and a little more.
+
+The obvious policy is **first come, first served**: take the request that has waited longest. The alternative looks at the cache before choosing: of everything waiting, take the request with the **longest cached prefix**, and fall back to arrival order when there is a tie.
+
+{{< include _generated/code_c10_pick.html >}}
+
+The call `tree.walk` is the read-only lookup from earlier. It costs a walk for each waiting request and changes nothing in the tree. The script serves the six requests both ways.
+
+{{< include _generated/out_c10_order_tiny.html >}}
+
+::: {#fig-c10-order}
+{{< include _generated/anim_c10_order.html >}}
+
+Six requests and a cache with room for one prefix, served in two orders. A marigold request found its prefix in the cache.
+:::
+
+In arrival order, every request finds nothing. Serving A1 fills the cache with prefix A. B1 comes next, needs the room, and evicts A. Then A2 arrives to find A gone, computes it again and evicts B. The cache is full the whole time and useless the whole time. This is called **thrashing**: memory is spent keeping rows that are thrown away just before they would have been needed.
+
+Longest prefix first serves the same six requests with the same cache and finds {{< var c10.tiny.prefix_found >}} of the {{< var c10.tiny.total >}} prompt tokens already computed. After A1, the requests with the longest cached prefix are A2 and A3, so they go next while prefix A is still there. Only then does the server move to B, pay for that prefix once, and reuse it twice. Nothing about the cache changed. The requests were merely put in an order in which neighbours resemble each other.
+
+That is the general principle. A small cache is useful when consecutive requests share a prefix, and a scheduler that picks the longest cached prefix produces exactly such runs: once one request of a family has been served, its siblings have the best match of anything in the queue, and the family is drained before the cache is turned over to the next one. A queue served this way is sometimes described as prefix-homogeneous: at any moment, the requests being worked on look alike from their first token.
+
+## Replaying chat and few-shot traffic
+
+Six requests of ten tokens are a cartoon. The next script replays two workloads on the real model, with real keys and values in the tree, at four cache budgets. It measures hit rate and time to the first token.
+
+The **chat** workload is {{< var c10.spark.chat.requests >}} requests: ten conversations of four turns each, behind two different system prompts of 600 tokens. Each turn adds a question of 50 tokens to everything said so far, and each answer is 100 tokens. A user sends the next turn as soon as the previous answer arrives, so at any moment one request per conversation is waiting.
+
+The **few-shot** workload is {{< var c10.spark.few_shot.requests >}} independent questions of 60 tokens. Each sits behind one of four blocks of worked examples, 1,200 tokens long, and all of them are waiting when the replay begins.
+
+The loop that serves them is short enough to read in full. `serve` is the function of @fig-c10-serve.
+
+{{< include _generated/code_c10_replay.html >}}
+
+To keep the run short, answers are not generated token by token. Their tokens are pushed through the model in a single pass, which leaves the same rows in the cache. The time to the first token is measured for real: it covers the lookup, the join and the prefill of whatever was not found. It does not include time spent waiting in the queue, which is counted separately, in requests.
+
+{{< include _generated/out_c10_replay.html >}}
+
+::: {#fig-c10-chat}
+{{< include _generated/fig_c10_chat.html >}}
+
+The chat workload: share of prompt tokens found in the cache, for two orders of service, as the cache is allowed to keep more.
+:::
+
+Read the chat lines at the largest budget first. With {{< var c10.budget.b8000.rows >}} rows, about {{< var c10.budget.b8000.mb >}} MB, everything ever computed stays in the tree, and the order of service makes no difference: {{< var c10.spark.chat.b8000.fcfs.hit >}}% of prompt tokens are found either way. The remainder is each system prompt the first time it appears and every new question, which nobody has seen before.
+
+Now shrink the cache. At {{< var c10.budget.b1000.rows >}} rows, arrival order finds {{< var c10.spark.chat.b1000.fcfs.hit >}}% and longest prefix first still finds {{< var c10.spark.chat.b1000.prefix.hit >}}%, which is {{< var c10.spark.chat.b1000.prefix.found >}} of the {{< var c10.spark.chat.prompt_tokens >}} prompt tokens that never had to go through the model. In arrival order the ten conversations take turns. By the time a conversation comes round again, nine others have been through the cache and its history is long gone. Longest prefix first notices that the conversation it has just answered is the one whose next turn is almost entirely cached, and stays with it. It needs room for one conversation, where arrival order needs room for all ten.
+
+The time to the first token follows the hit rate.
+
+| Cache budget | Chat, arrival order | Chat, longest prefix | Few-shot, arrival order | Few-shot, longest prefix |
+|---:|---:|---:|---:|---:|
+| {{< var c10.budget.b1000.rows >}} rows | {{< var c10.spark.chat.b1000.fcfs.ttft >}} ms | {{< var c10.spark.chat.b1000.prefix.ttft >}} ms | {{< var c10.spark.few_shot.b1000.fcfs.ttft >}} ms | {{< var c10.spark.few_shot.b1000.prefix.ttft >}} ms |
+| {{< var c10.budget.b2000.rows >}} rows | {{< var c10.spark.chat.b2000.fcfs.ttft >}} ms | {{< var c10.spark.chat.b2000.prefix.ttft >}} ms | {{< var c10.spark.few_shot.b2000.fcfs.ttft >}} ms | {{< var c10.spark.few_shot.b2000.prefix.ttft >}} ms |
+| {{< var c10.budget.b4000.rows >}} rows | {{< var c10.spark.chat.b4000.fcfs.ttft >}} ms | {{< var c10.spark.chat.b4000.prefix.ttft >}} ms | {{< var c10.spark.few_shot.b4000.fcfs.ttft >}} ms | {{< var c10.spark.few_shot.b4000.prefix.ttft >}} ms |
+| {{< var c10.budget.b8000.rows >}} rows | {{< var c10.spark.chat.b8000.fcfs.ttft >}} ms | {{< var c10.spark.chat.b8000.prefix.ttft >}} ms | {{< var c10.spark.few_shot.b8000.fcfs.ttft >}} ms | {{< var c10.spark.few_shot.b8000.prefix.ttft >}} ms |
+
+: Mean time to the first token on the {{< var spark.name >}}, not counting time in the queue. {#tbl-c10-ttft}
+
+::: {#fig-c10-few}
+{{< include _generated/fig_c10_few_shot.html >}}
+
+The few-shot workload. Each block of examples is 1,200 tokens, so the smallest budget cannot hold even one.
+:::
+
+The few-shot workload tells the same story with one instructive exception. At the largest budget all four blocks of examples fit, and both orders find {{< var c10.spark.few_shot.b8000.prefix.hit >}}%. In between, arrival order finds {{< var c10.spark.few_shot.b2000.fcfs.hit >}}% and then {{< var c10.spark.few_shot.b4000.fcfs.hit >}}% while longest prefix first is already at its ceiling: questions arrive in a random mix, so in arrival order a request hits only when a recent neighbour happened to use the same examples. The exception is the smallest budget, where both orders find {{< var c10.spark.few_shot.b1000.prefix.hit >}}%. A block of examples is 1,200 rows and the cache may keep 1,000. No order of service can make use of a cache that is smaller than one prefix. Scheduling multiplies the value of the memory a cache has. It does not replace the memory.
+
+On the {{< var a100.name >}} the hit rates are the same to the token, since they depend only on token ids. The times are another matter. At {{< var c10.budget.b2000.rows >}} rows the few-shot workload gets its first token after {{< var c10.a100.few_shot.b2000.fcfs.ttft >}} ms in arrival order and after {{< var c10.a100.few_shot.b2000.prefix.ttft >}} ms with longest prefix first, although one order finds {{< var c10.a100.few_shot.b2000.fcfs.hit >}}% of its prompt tokens in the cache and the other {{< var c10.a100.few_shot.b2000.prefix.hit >}}%. This is the effect met in @sec-kv. These prompts are about 1,300 tokens long, and a GPU of that size reads 1,300 tokens of a small model in little more time than it reads one, because the pass is dominated by fixed costs. The hit still removes most of the arithmetic, and that is capacity handed back to a GPU that is serving many requests at once. A single request on an idle large GPU simply does not feel it. With longer prompts it does: in the table of hit lengths above, the same server went from {{< var c10.a100.hit.none >}} ms to {{< var c10.a100.hit.full >}} ms on a prompt of {{< var c10.a100.hit.prompt >}} tokens.
+
+### What the better order costs
+
+Longest prefix first is not free, and the last column of the output shows the bill. In the chat replay under arrival order, nobody is passed over for more than {{< var c10.spark.chat.b1000.fcfs.wait >}} requests. Under longest prefix first somebody waits for {{< var c10.spark.chat.b1000.prefix.wait >}}: the user of the last conversation watches every other conversation run from beginning to end before their first question is touched. A rule that always prefers the best match can starve whoever does not match.
+
+The usual remedy is a limit on patience. The third order in the script, `longest prefix, patient`, picks the longest cached prefix unless the request at the head of the queue has already been passed over for {{< var c10.patience >}} requests, in which case that request goes next whatever it costs. At the smallest budget it finds {{< var c10.spark.chat.b1000.patient.hit >}}% of prompt tokens, and its longest wait is {{< var c10.spark.chat.b1000.patient.wait >}} requests. That sits between the two pure orders on both counts, which is what a compromise should do. Where to set the limit is a product decision: it trades the latency of the average user against the latency of the unluckiest one.
+
+## Retrieval prompts: where the prefix ends early
+
+One popular kind of prompt defeats all of this unless care is taken. A **retrieval** system answers a question by first searching a collection for relevant documents and then pasting the best few into the prompt, between the instructions and the question. The documents are a large share of the prompt, and the same popular documents are retrieved over and over. It sounds like the ideal case for reuse.
+
+The difficulty is the order. A retriever returns documents ranked by relevance to the question, so two questions that retrieve the same three documents will often list them differently. A prefix match stops at the first token that differs. If one prompt begins `instructions, document 7, document 2` and the next begins `instructions, document 2, document 7`, the match ends where the instructions end, and both documents are computed again in full.
+
+The last script measures this. {{< var c10.ret.requests >}} questions each retrieve three documents of {{< var c10.ret.doc >}} tokens from a collection of eight, some more popular than others. The prompts are built three ways: with the documents in the order the retriever returned them, with the same documents rearranged into one fixed order that every request uses, and with a fixed order that puts the most popular documents first. The cache is large enough to keep everything, so only the layout differs.
+
+{{< include _generated/out_c10_retrieval.html >}}
+
+::: {#fig-c10-layouts}
+{{< include _generated/fig_c10_layouts.html >}}
+
+The first six prompts of the run in two layouts, to scale. The match always ends at the first document that differs from everything cached.
+:::
+
+::: {#fig-c10-retrieval}
+{{< include _generated/fig_c10_retrieval.html >}}
+
+Share of prompt tokens found in the cache for the same questions and the same documents, laid out three ways.
+:::
+
+In retrieval order the cache finds {{< var c10.spark.ret.as_retrieved.hit >}}% of prompt tokens, which is the instructions, plus the leading documents whenever a request happens to begin with the same ones, in the same order, as an earlier request. With one fixed order it finds {{< var c10.spark.ret.one_fixed_order.hit >}}%, and the mean time to the first token falls from {{< var c10.spark.ret.as_retrieved.ttft >}} ms to {{< var c10.spark.ret.one_fixed_order.ttft >}} ms. Nothing was added to the cache. The same documents were simply made to line up. Putting popular documents first scored {{< var c10.spark.ret.most_popular_first.hit >}}%, about the same as an order chosen with no knowledge of popularity. On this run, what mattered was that every request agreed on an order, far more than which order it was.
+
+Rearranging has a cost that this script cannot see. The order of documents in a prompt can affect what the model answers, and a system that puts the most relevant document first may be doing so on purpose. Whether a fixed order hurts answer quality has to be measured on the task at hand before the saving is taken.
+
+### Why not cache each document separately?
+
+A tempting shortcut is to compute the keys and values of every document once, keep them in a library, and assemble a prompt's cache from the pieces in whatever order they are asked for. The end of the script tries the simplest version of this. Document D is cached twice at the same position: once behind document X, once behind document Y. Then the rows computed behind X are used in a prompt where D sits behind Y.
+
+{{< include _generated/code_c10_splice.html >}}
+
+{{< include _generated/out_c10_splice.html >}}
+
+::: {#fig-c10-splice}
+{{< include _generated/fig_c10_splice.html >}}
+
+How far the values of document D computed behind X are from the values computed behind Y, layer by layer.
+:::
+
+The first bar is the interesting one. In layer 0 the two sets of values are identical, a difference of {{< var c10.ret.gap_first >}}%. The input to the first layer is the token's own embedding, which knows nothing of its neighbours, so the rows computed from it are the same in both prompts. From the second layer on, the input to each layer is the output of attention in the layer below, and attention has looked at everything earlier in the prompt, including the document that differs. The difference is {{< var c10.ret.gap_second >}}% in layer 1 and reaches {{< var c10.ret.gap_max >}}% in layer {{< var c10.ret.gap_max_layer >}}.
+
+Rows that differ by this much are not the same rows. Fed to the model as if they were, they changed its first choice of token at {{< var c10.ret.changed >}} of the {{< var c10.ret.positions >}} positions that followed. A serving system that did this would return answers that differ from the uncached ones, silently and unpredictably, which is the one thing a cache may never do. This is why reuse in this chapter always means a prefix: the tokens must be equal from the very first one. A cached key or value is a statement about a token *and everything before it*.
+
+### Making prompts that can be reused
+
+The practical advice follows directly, and it is about the layout of a prompt more than about the cache.
+
+- Put what never changes first and what always changes last: instructions and tool descriptions, then examples, then documents in a fixed order, then the conversation, then the new question.
+- Keep anything volatile out of the beginning. A timestamp or a user's name in the first line of the instructions makes every prompt unique from token one, and the hit rate falls to nothing.
+- Match on tokens, not on text. Two strings that look alike may be split into tokens differently if a space or a line break moved, and the cache compares token ids.
+- Remember what cannot be shared. Cached rows belong to one set of model weights. A different model, or the same model after an update, cannot use them.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A prompt is found in the tree in full. Why does the model still run?"}
+The cache holds keys and values, not outputs. To choose the first token of the answer the server needs the model's output at the last position of the prompt, so that one token is run again with all the earlier rows as its cache. A full hit costs one decode step.
+:::
+
+::: {.callout-note collapse="true" title="Why may only a leaf be evicted?"}
+The rows of a node are valid only after the exact tokens on the path above it. An inner node is that path for everything stored beneath it. Removing it would leave those rows unreachable, or worse, reachable after a different beginning. Forgetting therefore works from the ends of sequences towards the root.
+:::
+
+::: {.callout-note collapse="true" title="Two system prompts differ only in their last sentence. How much of the cache can their conversations share?"}
+Everything up to the first token that differs, which is nearly the whole system prompt. The tree splits the node at that token: the common part stays in one node, and the two endings and all the conversations hang below as separate branches.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: with a cache twice as large, the hit rate doubles."}
+The hit rate depends on whether the prefix a request needs is still there when the request is served, and that depends on the traffic and the order of service as much as on size. In the replay, a cache one eighth of the largest found almost as many tokens when requests were served longest prefix first, and a cache smaller than a single prefix found nothing in any order. Size has a floor below which it is useless and a ceiling above which it adds nothing.
+:::
+
+## What to remember
+
+- Prompts that begin with the same tokens have the same keys and values for those tokens, so the prefill of a shared beginning can be done once.
+- A radix tree whose nodes own their rows finds the longest cached prefix to the token, and splits a node, tensors included, where a new sequence leaves it.
+- Forget the least recently used leaf, never an inner node, and never a node that a request has pinned.
+- A long hit saves prefill roughly in proportion to its length. A short one may save nothing if the engine takes a slower path for it, so measure. Every row kept costs memory, and a full hit still costs one decode step.
+- With a small cache, the order of service decides the hit rate. Longest cached prefix first keeps similar requests together, at the price of making dissimilar ones wait, so it needs a limit on patience.
+- Reuse is exact or it is wrong. The same document behind a different beginning has different rows in every layer but the first, so prompts should put stable content first and in a fixed order.
