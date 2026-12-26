@@ -29,7 +29,7 @@ def _frame(label, ylabel, xlabel, ymax, w=600, h=320):
     return f, (x0, x1, y0, y1)
 
 
-def line_chart(label, xlabels, series, ylabel, xlabel, unit="ms"):
+def line_chart(label, xlabels, series, ylabel, xlabel, unit="ms", fmt="{:.0f}", end_labels=True):
     """series: list of (name, values, 'a' or 'b'). The x axis is categorical."""
     ymax = nice_max(max(max(v) for _, v, _ in series))
     f, (x0, x1, y0, y1) = _frame(label, ylabel, xlabel, ymax)
@@ -42,7 +42,8 @@ def line_chart(label, xlabels, series, ylabel, xlabel, unit="ms"):
         f.o.append(f'<polyline points="{pts}" class="f-series {cls}"/>')
         for x, y in zip(xs, ys, strict=True):
             f.o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" class="f-dot {cls}"/>')
-        f.text(xs[-1] - 10, ys[-1] - 12, f"{name}: {values[-1]:.0f} {unit}", "f-tick strong", "end")
+        if end_labels:
+            f.text(xs[-1] - 10, ys[-1] - 12, f"{name}: {fmt.format(values[-1])} {unit}", "f-tick strong", "end")
     return f
 
 

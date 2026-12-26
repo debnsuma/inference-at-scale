@@ -21,11 +21,14 @@ number and chart is read from `results/`. Where a diagram sits beside a listing,
 block highlights the lines that implement it.
 
 ```bash
-make book      # needs Quarto; writes the site to book/_book/
+make book      # needs Quarto, and Chrome or Chromium for the PDF
 ```
 
-Open `book/_book/index.html` in a browser to read it. The diagrams are also written to
-`figures/` as SVG files.
+It writes the site and a PDF of the whole book to `book/_book/`. Open `book/_book/index.html`
+in a browser to read it. The diagrams are also written to `figures/` as SVG files.
+
+Its companion, [Distributed Training at Scale](https://github.com/debnsuma/distributed-training-at-scale),
+covers how the model is trained in the first place.
 
 ## Quick start
 
