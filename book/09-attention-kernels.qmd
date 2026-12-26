@@ -26,7 +26,7 @@ What plain attention touches for one head, drawn to scale. The three inputs and 
 
 @fig-c09-score-table is drawn to scale for a sequence of 1,024 tokens, and already the squares dwarf everything that goes in or comes out. The imbalance gets worse with length, because the slivers grow in step with [S]{.dS} and the squares grow with $\dS * \dS$. Take the shapes of one attention layer of `{{< var model >}}`: {{< var c09.spark.H >}} heads of width {{< var c09.spark.d >}}. At 8,192 tokens, $Q$, $K$ and $V$ together occupy {{< var c09.spark.s8192.inputs_mb >}} MB. One table of scores for the same layer occupies {{< var c09.spark.s8192.table_gb >}} GB. At 32,768 tokens it would be {{< var c09.spark.s32768.table_gb >}} GB, for a single layer, of numbers that are discarded a few milliseconds after they are written.
 
-It is worth being clear about when this square appears in serving. During decode with a KV cache there is one query, the newest token, so the scores are a single row of [S]{.dS} numbers and there is no square at all. The square appears whenever many queries are processed together: in prefill, when the whole prompt goes through the model in one pass, and in training. So what follows is about the cost of reading a prompt, which is what a user experiences as the wait for the first token.
+It is worth being clear about when this square appears in serving. During decode with a KV cache there is one query, the newest token, so the scores are a single row of [S]{.dS} numbers and there is no square at all. The square appears whenever many queries are processed together: in prefill, when the whole prompt goes through the model in one pass, and in training. So what follows is about the cost of reading a prompt, which is what a user experiences as the time to first token (TTFT).
 
 ## Two memories and the road between them
 
@@ -34,7 +34,7 @@ Why does a table that lives for a few milliseconds matter so much? The memory it
 
 Think of a cook at a chopping board. The board is small, and anything on it can be picked up instantly. The pantry is huge, and it is down a corridor. A cook who walks to the pantry for every single ingredient spends the day walking, however quick the knife work is.
 
-A GPU has the same two kinds of storage. Its main memory is the pantry: tens of gigabytes, where the weights, the KV cache and every tensor a program creates are kept. This chapter calls it **slow memory**. Close to the arithmetic units there is a far smaller amount of storage, the registers and on-chip memory that a running computation works in, thousands of times smaller than the main memory and much quicker to reach. Call it **fast memory**. Arithmetic happens only on what is in fast memory. Everything else must first travel there from slow memory, and every result that is to be kept must travel back. The rate at which data can make that trip is limited, and for many computations that limit, and not the speed of the arithmetic, decides how long they take.
+A GPU has the same two kinds of storage. Its main memory is the pantry: tens of gigabytes, where the weights, the KV cache and every tensor a program creates are kept. This chapter calls it **slow memory**. Close to the arithmetic units there is a far smaller amount of storage, the registers and on-chip memory that a running computation works in, thousands of times smaller than the main memory and much quicker to reach. Call it **fast memory**. Arithmetic happens only on what is in fast memory. Everything else must first travel there from slow memory, and every result that is to be kept must travel back. The rate at which data can make that trip is limited, which is the memory bandwidth of @sec-measure, and for many computations that limit, and not the speed of the arithmetic, decides how long they take.
 
 Now follow the score table through plain attention with that picture in mind.
 
@@ -52,7 +52,7 @@ A table crosses four times, and the tables are the large term. The arithmetic pe
 
 The remedy suggests itself. Bring a piece of $Q$, $K$ and $V$ to the chopping board, do *everything* that needs doing with it, the scores, the softmax and the blend, and carry only the finished output back. The scores would be born in fast memory and die there. For that to work, the pieces must be small enough to fit, which means the computation has to be cut into blocks. And there the plan runs into the softmax.
 
-## Softmax, a few scores at a time
+## Softmax, a few scores at a time {#sec-c09-online}
 
 The matrix products in attention are easy to cut up. A product of a block of queries with a block of keys is just a block of the full product. Softmax is the awkward step. The weight of one score depends on all the scores in its row:
 
@@ -119,7 +119,7 @@ Tiled attention and its code. The grid at the top is the score table that plain 
 1. **Take a tile of queries.** $T$ rows of $Q$ come in, and three running values are started for them: the maximum `m` at minus infinity, the sum `total` at zero and the blend `acc` at zero. There is one of each per query row.
 2. **Bring in a tile of keys and values.** Notice where the inner loop stops. The causal mask forbids a token from looking at later tokens, so a tile of keys that lies entirely after this tile of queries would contribute nothing. The loop never visits it. Half of the table is not merely unstored, it is never computed.
 3. **Score this tile only.** The product of $T$ queries with $T$ keys gives $T * T$ scores. Within the one tile that straddles the diagonal, the entries that look forward are masked as usual.
-4. **Update the running values.** These six lines are the previous section, applied to every query row at once, with the blend `acc` added.
+4. **Update the running values.** These six lines are the running softmax of @sec-c09-online, applied to every query row at once, with the blend `acc` added.
 5. **Divide once and write.** After the last visible tile of keys, `acc / total` is the finished output for these $T$ queries. It is the only thing that goes back to slow memory.
 
 The animation below follows the loops through a table cut four tiles by four.
@@ -136,7 +136,7 @@ Does it give the same answer? The next script builds random $Q$, $K$ and $V$ for
 
 Plain attention held {{< var c09.eq.scores_plain >}} scores at once. With tiles of 64 rows there were never more than {{< var c09.eq.t64 >}} in existence, and with tiles of 7 only {{< var c09.eq.t7 >}}. The outputs differ from the plain result by about {{< var c09.eq.worst_gap >}} at most, which is the rounding of 64-bit arithmetic done in a different order, and by about {{< var c09.eq.gap32 >}} in 32-bit numbers. The size of the tile changes how much is held, and never what is computed. The same comparison runs as an automated test with seven tile sizes and with scores in the thousands, where a softmax without the running maximum would overflow.
 
-## Counting the bytes that travel
+## Counting the bytes that travel {#sec-c09-traffic}
 
 The scores no longer cross between the memories at all. But tiling is not free, and an honest account has to count what it sends across instead.
 
@@ -175,7 +175,7 @@ These are counts, not timings, and they describe an idealised machine with exact
 Now the measurement. The next script builds $Q$, $K$ and $V$ on the GPU with the shapes of one layer of `{{< var model >}}`, {{< var c09.spark.H >}} heads of width {{< var c09.spark.d >}}, in 16-bit numbers, and computes causal attention three ways as the sequence grows.
 
 - **plain**: the function from the start of the chapter.
-- **kernel**: PyTorch's built-in `scaled_dot_product_attention`. On a GPU this call hands the whole of attention to a single compiled routine, a *kernel*, instead of a chain of separate operations.
+- **kernel**: PyTorch's built-in `scaled_dot_product_attention`. On a GPU this call hands the whole of attention to a single compiled routine, one kernel in the sense of @sec-measure, instead of a chain of separate operations.
 - **tiled**: the Python function from @fig-c09-tiled, unchanged, running on the GPU with tiles of {{< var c09.spark.tile >}} rows.
 
 For each it records two things: the time, and the extra memory the computation needed beyond the inputs it was given.
@@ -223,7 +223,7 @@ The middle line of each group in the output is the most instructive, because it 
 
 The Python tiled attention delivered on memory. At 16,384 tokens it needed {{< var c09.spark.s16384.tiled_mb >}} MB where the plain version needed {{< var c09.spark.s16384.plain_gb >}} GB, and its footprint barely moves as the sequence grows, since it is a handful of tile-sized temporaries plus the output. It also ran the 32,768-token case that the plain version could not be given.
 
-It delivered very little on time. It took {{< var c09.spark.s16384.tiled_ms >}} ms at 16,384 tokens, in the same range as the plain version even though it skips the future half of the table, and {{< var c09.spark.s16384.tiled_slower >}} times slower than the kernel. The reason is in the previous section. Its tiles have {{< var c09.spark.tile >}} rows for each of {{< var c09.spark.H >}} heads, so one tile of scores is 32 MB. That is small next to a table of {{< var c09.spark.s16384.table_gb >}} GB, and vastly larger than any fast memory. Each line of the Python loop is still a separate operation that writes its whole result to slow memory, so every score still makes the round trip. The tables were cut into pieces, and the pieces still travel.
+It delivered very little on time. It took {{< var c09.spark.s16384.tiled_ms >}} ms at 16,384 tokens, in the same range as the plain version even though it skips the future half of the table, and {{< var c09.spark.s16384.tiled_slower >}} times slower than the kernel. The reason is in @sec-c09-traffic. Its tiles have {{< var c09.spark.tile >}} rows for each of {{< var c09.spark.H >}} heads, so one tile of scores is 32 MB. That is small next to a table of {{< var c09.spark.s16384.table_gb >}} GB, and vastly larger than any fast memory. Each line of the Python loop is still a separate operation that writes its whole result to slow memory, so every score still makes the round trip. The tables were cut into pieces, and the pieces still travel.
 
 So the two benefits of tiling come apart. Cutting the computation into tiles saves the *footprint*, at any tile size and in any language. Saving the *traffic* requires tiles small enough to live in fast memory, and a single routine that carries a tile from product to softmax to blend without putting it down. That cannot be written as a sequence of framework operations. It has to be one kernel, which is why the fast version is something a library provides and not something assembled from `matmul` and `softmax`.
 
@@ -231,7 +231,7 @@ So the two benefits of tiling come apart. Cutting the computation into tiles sav
 
 The running maximum, sum and blend turn out to solve a second problem, one that belongs to decode and not to prefill.
 
-The chapter on cache memory management showed why a serving system stops storing each sequence's keys and values as one long tensor. It cuts the cache into fixed-size pages, hands them out from a shared pool as sequences grow, and records in a block table which pages belong to which sequence, in order. The pages of one sequence end up scattered all over the pool.
+@sec-paging showed why a serving system stops storing each sequence's keys and values as one long tensor. It cuts the cache into fixed-size blocks, which this chapter calls pages, hands them out from a shared pool as sequences grow, and records in a block table which pages belong to which sequence, in order. The pages of one sequence end up scattered all over the pool.
 
 That raises a question for attention. A decode step must compare the new token's query with every cached key of its sequence. If the keys are scattered, how? The plain answer is to gather them first: copy every page of the sequence into one contiguous tensor and attend as usual. That means copying the whole cache of the sequence on every decode step, for every sequence in the batch, only to throw the copy away.
 
@@ -261,7 +261,7 @@ It does not touch the KV cache. The cache holds keys and values, which are the n
 
 It gives up the table. Sometimes people do want the weights, to look at what a model attended to. A tiled kernel cannot return them, because it never had them all at once. Asking a library for the attention weights typically forces it back onto the plain path, with the plain cost.
 
-And it is exact. Unlike methods that shrink the cache by storing fewer bits or dropping tokens, there is no accuracy to trade away here, which is why it is simply switched on everywhere and rarely discussed. On the two machines of this book, calling the built-in function instead of writing the steps out was worth between {{< var c09.a100.s16384.speedup >}} and {{< var c09.spark.s16384.speedup >}} times in speed at 16,384 tokens, with identical results.
+And it is exact. Unlike methods that shrink the cache by storing fewer bits (@sec-smaller) or dropping tokens (@sec-forget), there is no accuracy to trade away here, which is why it is simply switched on everywhere and rarely discussed. On the two machines of this book, calling the built-in function instead of writing the steps out was worth between {{< var c09.a100.s16384.speedup >}} and {{< var c09.spark.s16384.speedup >}} times in speed at 16,384 tokens, with identical results.
 
 ## Check yourself
 

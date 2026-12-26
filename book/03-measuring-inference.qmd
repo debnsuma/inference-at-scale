@@ -22,16 +22,16 @@ One request from arrival to last token. Each bracket is one of the numbers a ser
 
 Four numbers come out of this picture, and two of them are already familiar.
 
-- **Time to first token (TTFT)** runs from the moment the request arrives to the moment the first token appears. In @sec-intro it was simply the time of prefill, because the request never had to wait. On a busy server it is the wait in line *plus* prefill, and the wait is usually the larger part.
-- **Time per output token (TPOT)** is the gap between one token and the next: the time of one decode step. Two definitions are in use and they are not quite the same. TPOT is usually an average for a request: the time after the first token divided by the number of later tokens. **Inter-token latency** is each individual gap. A request whose text arrives in bursts with pauses between them can have a fine TPOT and a poor worst gap, so a careful report gives both.
+- Time to first token (TTFT) runs from the moment the request arrives to the moment the first token appears. In @sec-intro it was simply the time of prefill, because the request never had to wait. On a busy server it is the wait in line *plus* prefill, and the wait is usually the larger part.
+- Time per output token (TPOT) is, as before, the gap between one token and the next: the time of one decode step. Two definitions are in use and they are not quite the same. TPOT is usually an average for a request: the time after the first token divided by the number of later tokens. **Inter-token latency** is each individual gap. A request whose text arrives in bursts with pauses between them can have a fine TPOT and a poor worst gap, so a careful report gives both.
 - **End-to-end latency** is the whole span, from arrival to the last token. It is what a program waiting for a complete answer experiences.
-- **Tokens per second** is a count of tokens divided by a time. For one request it is the speed at which its answer is written. Added up over every request a server is handling, it is the server's **throughput**, the number an operator cares about because it decides what each answer costs. Check which tokens a quoted throughput counts. *Output-token* throughput counts only what was written. *Total-token* throughput adds the prompt tokens that were read, and since prefill reads thousands of tokens a second, it can be many times larger for the same server on the same day.
+- **Tokens per second** is a count of tokens divided by a time. For one request it is the speed at which its answer is written. Added up over every request a server is handling, it is the server's throughput, the number an operator cares about because it decides what each answer costs. Check which tokens a quoted throughput counts. *Output-token* throughput counts only what was written. *Total-token* throughput adds the prompt tokens that were read, and since prefill reads thousands of tokens a second, it can be many times larger for the same server on the same day.
 
 The rule from @sec-intro still ties them together, with one more term at the front:
 
 $$\text{end-to-end latency} = \text{wait} + \text{prefill} + (\text{output tokens} - 1) * \text{TPOT}$$
 
-The first script of this chapter begins by measuring these for {{< var c03.spark.requests >}} requests with prompts and answers of different lengths, each served alone. Here it is, with the rest of its output, which the next two sections read.
+The first script of this chapter begins by measuring these for {{< var c03.spark.requests >}} requests with prompts and answers of different lengths, each served alone. Here it is, with the rest of its output. Part 1 is read here and Part 2 in @sec-c03-tail.
 
 {{< include _generated/out_c03_metrics.html >}}
 
@@ -48,7 +48,7 @@ Which of these numbers matters depends on the shape of the request, and requests
 
 A benchmark run on one of these shapes says little about the others, so a measurement is only as useful as its description of the workload.
 
-## Why the average hides what matters
+## Why the average hides what matters {#sec-c03-tail}
 
 Imagine ten requests. Nine of them get their first token in 1 second, and one gets it in 11 seconds. The average is 2 seconds. Now ask who actually experienced 2 seconds. Nobody did. The average describes no one, and it hides the one fact an operator most needs to know, which is that somebody waited 11 seconds.
 
@@ -241,11 +241,11 @@ With 64 sequences in the pass, the step takes {{< var c03.spark.b64_slower >}} t
 Tokens per second from one GPU, all sequences together, on the {{< var spark.name >}}.
 :::
 
-Two details of the output deserve a comment. The step for two sequences ({{< var c03.spark.b2_ms >}} ms) is no slower than the step for one ({{< var c03.spark.b1_ms >}} ms), and on this machine it is usually a little faster. The work did not shrink. A product of a matrix with a single row is handed to a different library routine than a product with several rows, and here the single-row routine is the slower of the two. And beyond 64 the step time does start to climb: at {{< var c03.spark.last_batch >}} sequences a step takes {{< var c03.spark.last_ms >}} ms, {{< var c03.spark.last_slower >}} times the step for one. The batch is no longer free. The next section works out what it is paying for.
+Two details of the output deserve a comment. The step for two sequences ({{< var c03.spark.b2_ms >}} ms) is no slower than the step for one ({{< var c03.spark.b1_ms >}} ms), and on this machine it is usually a little faster. The work did not shrink. A product of a matrix with a single row is handed to a different library routine than a product with several rows, and here the single-row routine is the slower of the two. And beyond 64 the step time does start to climb: at {{< var c03.spark.last_batch >}} sequences a step takes {{< var c03.spark.last_ms >}} ms, {{< var c03.spark.last_slower >}} times the step for one. The batch is no longer free. @sec-c03-envelope works out what it is paying for.
 
 The one-at-a-time server of the queueing experiment was leaving almost all of this on the table. On the {{< var a100.name >}}, where the step is almost all overhead, the result is more extreme still: at {{< var c03.a100.last_batch >}} sequences a step takes {{< var c03.a100.last_slower >}} times as long as for one, and the GPU delivers {{< var c03.a100.last_tps >}} tokens per second.
 
-## A prediction on the back of an envelope
+## A prediction on the back of an envelope {#sec-c03-envelope}
 
 A measurement is more convincing when it could have been predicted, and the pieces of a prediction are all on the table.
 
@@ -281,7 +281,7 @@ Put the two axes that matter on one chart: what each user feels against what the
 Each point is a batch size. Moving right, the GPU delivers more. Moving up, every user waits longer between tokens. Measured on the {{< var spark.name >}}.
 :::
 
-From one sequence to 64 the output of the GPU grows {{< var c03.spark.b64_gain >}} times while the gap between a user's tokens goes from {{< var c03.spark.b1_ms >}} ms to {{< var c03.spark.b64_ms >}} ms. On this stretch throughput is nearly free, which is why every serving system batches before it does anything else.
+From one sequence to 64 the output of the GPU grows {{< var c03.spark.b64_gain >}} times while the gap between a user's tokens goes from {{< var c03.spark.b1_ms >}} ms to {{< var c03.spark.b64_ms >}} ms. On this stretch throughput is nearly free, which is why every serving system batches before it does anything else (@sec-batching).
 
 Then the line turns upward. At {{< var c03.spark.last_batch >}} sequences the GPU delivers {{< var c03.spark.last_tps >}} tokens per second, {{< var c03.spark.last_gain >}} times what it gave one user, but each user now receives {{< var c03.spark.last_each >}} tokens per second where a lone user received {{< var c03.spark.b1_tps >}}. More throughput is being bought with everyone's latency.
 
@@ -305,11 +305,11 @@ The measurements of this chapter sort the techniques of inference into families,
 Five limits, and the kind of technique that moves each one.
 :::
 
-- **The fixed cost of a step** is addressed by getting more out of each launch: batching spreads one set of launches over many tokens, and compiled graphs or a serving engine written in a compiled language remove launches and the Python between them.
-- **Reading the weights** is addressed by moving fewer bytes for each token. Quantisation stores a weight in 8 or 4 bits where this chapter used 16, a smaller model has fewer weights, and batching or methods that produce several tokens from one pass share one reading among more tokens.
-- **The arithmetic**, which limits prefill and very large batches, is addressed by doing less of it (reusing the cache of a prompt prefix seen before, faster attention kernels) or by dividing it among several GPUs.
-- **Memory for the caches** limits the batch long before the time of a step does, as @sec-kv showed. It is addressed by storing fewer keys and values, in fewer bits, in small pages so that none is wasted.
-- **Waiting in line** produces the tail. It is addressed by scheduling: requests join and leave a running batch at every step, work that would make everyone late is refused or delayed, and replicas are added under sustained load.
+- **The fixed cost of a step** is addressed by getting more out of each launch: batching spreads one set of launches over many tokens (@sec-batching), and compiled graphs (@sec-overhead) or a serving engine written in a compiled language remove launches and the Python between them.
+- **Reading the weights** is addressed by moving fewer bytes for each token. Quantisation stores a weight in 8 or 4 bits where this chapter used 16 (@sec-weights), a smaller model has fewer weights, and batching or methods that produce several tokens from one pass (@sec-speculative) share one reading among more tokens.
+- **The arithmetic**, which limits prefill and very large batches, is addressed by doing less of it, reusing the cache of a prompt prefix seen before (@sec-prefix-reuse), by moving fewer bytes around it, with attention kernels that stay in fast memory (@sec-attention-kernels), or by dividing it among several GPUs (@sec-multi-gpu).
+- **Memory for the caches** limits the batch long before the time of a step does, as @sec-kv showed. It is addressed by storing fewer keys and values, in fewer bits (@sec-smaller), in small pages so that none is wasted (@sec-paging).
+- **Waiting in line** produces the tail. It is addressed by scheduling: requests join and leave a running batch at every step, work that would make everyone late is refused or delayed (@sec-scheduling), and replicas are added under sustained load (@sec-fleet).
 
 Read from right to left, the list is a warning. A technique helps only when the limit it addresses is the one in force. Quantising the weights of a model whose decode step is all launch overhead buys memory and no speed. A faster GPU does nothing for a step that is waiting for Python. Measure first, and the choice of technique mostly makes itself.
 

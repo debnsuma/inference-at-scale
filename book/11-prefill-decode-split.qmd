@@ -8,7 +8,7 @@ Reading a prompt and writing an answer are two different jobs, and a GPU that do
 
 Picture a post office with a single clerk. Most customers want a stamp, which takes a few seconds. Now and then somebody arrives with forty parcels to weigh. While the parcels are on the scale, the stamp queue stands still. The clerk can try to be fair by weighing two parcels, selling a few stamps, and weighing two more. The stamp customers are happier, and the parcel customer now waits much longer than the weighing itself would take. No way of ordering the work removes the real problem, which is that one person has two very different jobs.
 
-A GPU that serves a language model is that clerk. @sec-intro showed that a request has two phases. **Prefill** reads the whole prompt in one large pass. **Decode** writes the answer one token for each small pass. The chapter on scheduling measured what happens when both share a GPU: a long prompt that joins a pass makes every user who is in the middle of an answer wait for it. The remedy there was **chunked prefill**, which feeds the prompt in pieces between decode steps. It is the clerk weighing two parcels at a time. The users who are reading an answer no longer notice, and the newcomer pays for it with a later first token.
+A GPU that serves a language model is that clerk. @sec-intro showed that a request has two phases. Prefill reads the whole prompt in one large pass. Decode writes the answer one token for each small pass. @sec-scheduling measured what happens when both share a GPU: a long prompt that joins a pass makes every user who is in the middle of an answer wait for it. The remedy there was chunked prefill, which feeds the prompt in pieces between decode steps. It is the clerk weighing two parcels at a time. The users who are reading an answer no longer notice, and the newcomer pays for it with a later first token.
 
 A post office solves this with a second counter: parcels at one, stamps at the other. For a model the same move is called **disaggregated serving**, or simply splitting prefill from decode: some GPUs only read prompts, other GPUs only write answers.
 
@@ -41,7 +41,7 @@ So the two phases pull a GPU in opposite directions.
 | Tokens in one pass | thousands, from one request | one for each request |
 | Best batch | small | as large as memory allows |
 | Limited by | arithmetic per second | memory for caches |
-| The user feels it as | time to first token | time between tokens |
+| The user feels it as | time to first token | time per output token |
 | Lasts | one pass | hundreds of passes |
 
 A GPU that serves both has to compromise on every row, and every long pass for one phase is a silence for the other. Giving each phase its own GPUs lets each be run the way it wants: the prefill GPUs take one prompt at a time and finish it as fast as arithmetic allows, and the decode GPUs run one steady pass after another with as many conversations as fit.
@@ -74,7 +74,7 @@ One request on two GPUs. Marigold marks what the step that just ran has written 
 
 Two details matter later. The first token of the answer comes from GPU 0, because prefill produces it as a by-product: the last row of its scores is the prediction for what follows the prompt. The user does not wait for the handoff to see it. And once the copy has landed, GPU 0 keeps nothing. A prefill GPU needs very little memory beyond the weights.
 
-Here is the same thing as code, using the ordinary model from the earlier chapters, loaded twice: one copy of the weights on each GPU.
+Here is the same thing as code, using the ordinary model of @sec-kv, loaded twice: one copy of the weights on each GPU.
 
 ::: {#fig-c11-three .column-page-right}
 {{< include _generated/panel_c11_three_steps.html >}}
@@ -90,7 +90,7 @@ The middle step is the new one, and it is short.
 
 {{< include _generated/out_c11_handoff.html >}}
 
-The tokens are the same, {{< var c11.hand.same >}} of {{< var c11.hand.steps >}}. The three timings already hint at the result of the next section. Reading the prompt took {{< var c11.hand.prefill >}} ms, each decode step {{< var c11.hand.decode >}} ms, and moving {{< var c11.hand.mb >}} MB between the GPUs took {{< var c11.hand.move >}} ms.
+The tokens are the same, {{< var c11.hand.same >}} of {{< var c11.hand.steps >}}. The three timings already hint at what the handoff costs. Reading the prompt took {{< var c11.hand.prefill >}} ms, each decode step {{< var c11.hand.decode >}} ms, and moving {{< var c11.hand.mb >}} MB between the GPUs took {{< var c11.hand.move >}} ms.
 
 On a machine with one GPU there is nothing to hand over to, and the script says so and stops:
 
@@ -124,7 +124,7 @@ That gives a clean test for any link. The cache is worth moving only if moving i
 
 $$\frac{\text{cache bytes}}{\text{link speed}} < \text{prefill time}$$
 
-Both sides grow with the length of the prompt, so it is easier to compare rates. A prefill is, among other things, a machine that produces cache bytes. On the {{< var a100.name >}} it reads its longest prompt here at a rate that writes {{< var c11.tr.prefill_rate >}} GB of cache per second, the last line of the output above. A link has to be faster than that to be worth using. NVLink is faster by a wide margin. The detour through host memory is only just faster. And {{< var c11.tr.prefill_rate >}} GB/s is about {{< var c11.tr.prefill_rate_gbit >}} gigabits per second, which is more than many of the network links that join one server to another can carry.
+Both sides grow with the length of the prompt, so it is easier to compare rates. A prefill is, among other things, a machine that produces cache bytes. On the {{< var a100.name >}} it reads its longest prompt here at a rate that writes {{< var c11.tr.prefill_rate >}} GB of cache per second, the last line of the output above. A link has to be faster than that to be worth using. The direct link is faster by a wide margin. The detour through host memory is only just faster. And {{< var c11.tr.prefill_rate >}} GB/s is about {{< var c11.tr.prefill_rate_gbit >}} gigabits per second, which is more than many of the network links that join one server to another can carry.
 
 ::: {#fig-c11-links}
 {{< include _generated/fig_c11_links.html >}}
@@ -138,7 +138,7 @@ The balance shifts with the model and the GPU, and it helps to see why. The size
 
 ## Sending fewer bytes
 
-If the link is the bottleneck, the other lever is to send less. The values in the cache are stored in 16 bits each. They could be sent in 8, or in 4, and turned back into 16 on arrival. This is **quantisation**: representing each number with one of a small set of evenly spaced steps.
+If the link is the bottleneck, the other lever is to send less. The values in the cache are stored in 16 bits each. They could be sent in 8, or in 4, and turned back into 16 on arrival. This is the quantisation of @sec-smaller: representing each number with one of a small set of evenly spaced steps.
 
 A tiny example shows the method. Take one row of four values: 0.5, -2.0, 1.0 and 0.0. The largest in size is 2.0. With 8 bits there are 127 steps on either side of zero, so make one step worth 2.0 / 127 and write each value as a whole number of steps: 32, -127, 64 and 0. Those four small integers travel, together with the size of the step. The receiver multiplies back and gets 0.504, -2.0, 1.008 and 0.0. The row arrived in half the bytes, and it arrived slightly wrong.
 
@@ -160,11 +160,11 @@ Total time to get a cache of {{< var c11.bits.tokens >}} tokens from GPU 0 to GP
 
 The bytes behave as expected: {{< var c11.bits.b16.mb >}} MB becomes {{< var c11.bits.b8.mb >}} MB at 8 bits and {{< var c11.bits.b4.mb >}} MB at 4, a little over a half and a quarter because each row also carries its step.
 
-The time does not. On this link, shrinking the cache makes the handoff *slower*, {{< var c11.bits.b8.total >}} ms against {{< var c11.bits.b16.total >}} ms. The copy was never the expensive part here, and dividing, rounding and multiplying back several hundred megabytes of numbers is real work for both GPUs. The script turns this into a threshold: the bytes saved by going to 8 bits take longer to send than the extra work takes to do only on a link slower than about {{< var c11.bits.b8.pays >}} GB/s. NVLink is far above that line, so on this server the cache should be sent as it is. Any ordinary network between servers is far below it, and there shrinking wins easily.
+The time does not. On this link, shrinking the cache makes the handoff *slower*, {{< var c11.bits.b8.total >}} ms against {{< var c11.bits.b16.total >}} ms. The copy was never the expensive part here, and dividing, rounding and multiplying back several hundred megabytes of numbers is real work for both GPUs. The script turns this into a threshold: the bytes saved by going to 8 bits take longer to send than the extra work takes to do only on a link slower than about {{< var c11.bits.b8.pays >}} GB/s. The direct link is far above that line, so on this server the cache should be sent as it is. Any ordinary network between servers is far below it, and there shrinking wins easily.
 
 The answer is the subtle part. With 8 bits the model still reads out the {{< var c11.bits.b8.right >}} shelf, and over {{< var c11.bits.steps >}} steps it makes the same choice as the exact cache on {{< var c11.bits.b8.same >}} of them, although every score has shifted a little. With 4 bits the scores move much further, {{< var c11.bits.b4.change >}} on average against {{< var c11.bits.b8.change >}}, the choices agree on {{< var c11.bits.b4.same >}} of {{< var c11.bits.steps >}} steps, and the shelf it reads out is the {{< var c11.bits.b4.right >}} one. Compare the "it answers" lines in the output: the damaged cache does not produce nonsense. It produces a fluent answer of exactly the right form, which is the worst way for a system to fail. Even the 8-bit result deserves care. The plain handoff was exact, and its equality was a guarantee. A shrunken cache gives that up, and "the same on every step of one test" is evidence, not proof.
 
-Quantising is not the only way to send less. If GPU 1 already holds the cache of the first part of a prompt, for example a system prompt shared by every request, only the keys and values of the remaining tokens need to travel.
+Quantising is not the only way to send less. If GPU 1 already holds the cache of the first part of a prompt, for example a system prompt shared by every request, as in @sec-prefix-reuse, only the keys and values of the remaining tokens need to travel.
 
 ## Two pools and a router
 
@@ -178,7 +178,7 @@ A split service. A request is read by any free GPU of the prefill pool. Its cach
 
 There are two routing decisions. Choosing a prefill GPU is easy, because a prefill GPU keeps nothing between requests: any one that is free will do. Choosing a decode GPU is a commitment. The conversation's cache will live there for hundreds of passes, and moving it again would cost another handoff. The rule used in this chapter is the simplest sensible one, the decode GPU that currently holds the fewest conversations. A production router would look at free cache memory instead of a count, since conversations differ greatly in length, and would send a returning conversation back to the GPU that still holds its earlier turns.
 
-To measure a split service the chapter needs a small serving engine, of the kind the scheduling chapter built: a model whose KV cache is a table of numbered slots, one per conversation, so that sequences can join and leave between passes. With the cache laid out like that, the handoff is a copy from a slot on one GPU into a slot on another.
+To measure a split service the chapter needs a small serving engine, of the kind @sec-scheduling built: a model whose KV cache is a table of numbered slots, one per conversation, so that sequences can join and leave between passes. With the cache laid out like that, the handoff is a copy from a slot on one GPU into a slot on another.
 
 {{< include _generated/code_c11_move_slots.html >}}
 
@@ -198,7 +198,7 @@ One point about method. A single Python program drives all the GPUs here, one pa
 
 Now the comparison the chapter has been building towards. {{< var c11.ways.requests >}} requests arrive at random over {{< var c11.ways.seconds >}} seconds, {{< var c11.ways.long >}} of them with a prompt of 2,048 to 4,096 tokens and the others with a short one. They are served by the same two GPUs in three ways. In the first two, each GPU is a complete server doing both jobs, and requests are dealt to them in turn. One of those takes each prompt whole into the next pass, and the other uses chunked prefill with a budget of {{< var c11.ways.budget >}} tokens for a pass. In the third, GPU 0 only reads prompts and GPU 1 only writes answers.
 
-A request counts as well served if its first token came within {{< var c11.ways.ttft_target >}} ms and it was never left waiting more than {{< var c11.ways.gap_target >}} ms for the next one. The rate of requests that meet such targets is called **goodput**: throughput, counting only the work that was good enough.
+A request counts as well served if its first token came within {{< var c11.ways.ttft_target >}} ms and it was never left waiting more than {{< var c11.ways.gap_target >}} ms for the next one. The rate of requests that meet such targets is the goodput of @sec-measure: throughput, counting only the work that was good enough.
 
 {{< include _generated/out_c11_ways.html >}}
 
@@ -255,7 +255,7 @@ The split is a trade like every other in this book, and the measurements above m
 - **When the traffic keeps changing shape.** A shared GPU is never idle while there is work of either kind. A split pool is idle whenever its kind of work is scarce, and the right division at noon is the wrong one at midnight.
 - **When the second token matters as much as the first.** The handoff puts a short pause between the first two tokens of every answer.
 
-Where it wins is the case the scheduling chapter could only soften: long prompts arriving among users who are reading answers, on hardware where moving a cache is cheap. There the split gives the newcomer an undivided GPU and gives the readers a GPU that no prompt will ever interrupt.
+Where it wins is the case @sec-scheduling could only soften: long prompts arriving among users who are reading answers, on hardware where moving a cache is cheap. There the split gives the newcomer an undivided GPU and gives the readers a GPU that no prompt will ever interrupt.
 
 ## Check yourself
 

@@ -10,7 +10,7 @@ A server has a ceiling. The one measured in this chapter finishes about {{< var 
 
 There are two more reasons not to rely on one server. It will sometimes stop, for a fault or an upgrade, and the service stops with it. And traffic is not steady: a machine large enough for three in the afternoon is mostly idle at three in the morning, at the same price per hour.
 
-The remedy for all three is the same. Run several complete, independent copies of the server and spread the requests over them. Each copy is called a **replica**. A replica has its own GPU, its own copy of the weights and its own KV cache, and shares none of them. This is different from spreading one model across several GPUs, as the chapter on one model on several GPUs describes: that makes one large model fit, and its GPUs must talk to each other at every layer. Replicas never talk to each other at all. A group of replicas serving the same model is a **fleet**.
+The remedy for all three is the same. Run several complete, independent copies of the server and spread the requests over them. Each copy is a replica, the first scheme of @sec-multi-gpu. A replica has its own GPU, its own copy of the weights and its own KV cache, and shares none of them. This is different from spreading one model across several GPUs, as the other schemes of that chapter do: that makes one large model fit, and its GPUs must talk to each other for every token. Replicas never talk to each other at all. A group of replicas serving the same model is a **fleet**.
 
 Something has to stand in front of the fleet and decide where each request goes. That is the **router**, and it is the one new component of this chapter.
 
@@ -28,19 +28,19 @@ A word on what is real here. The A100 server used in this book has {{< var c19.a
 
 Before routing anything, we need to know what one replica does with one request, because every later number is built from it.
 
-The traffic in this chapter comes from **tenants**. A tenant is one customer of the service: an application with its own long set of instructions, sent at the start of every request, followed by a short question that changes each time. Here the shared part, the **prefix**, is {{< var c19.a100.one.prefix >}} tokens, the question is {{< var c19.a100.one.question >}} tokens and the answer {{< var c19.a100.one.answer >}} tokens. An assistant with a long handbook, a set of tool descriptions or a retrieved document produces requests of this shape all day.
+The traffic in this chapter comes from **tenants**. A tenant is one customer of the service: an application with its own long set of instructions, sent at the start of every request, followed by a short question that changes each time. Here the shared part, the prefix, is {{< var c19.a100.one.prefix >}} tokens, the question is {{< var c19.a100.one.question >}} tokens and the answer {{< var c19.a100.one.answer >}} tokens. An assistant with a long handbook, a set of tool descriptions or a retrieved document produces requests of this shape all day.
 
-@sec-kv showed that the keys and values of a token depend only on that token and the ones before it. So the keys and values of a tenant's prefix are the same in every one of its requests, and a replica that keeps them after the first request can skip the prefix in the second. The chapter on prefix reuse at scale builds a careful data structure for this. Here the simplest form is enough: a dictionary from tenant to the KV cache of its prefix.
+@sec-kv showed that the keys and values of a token depend only on that token and the ones before it. So the keys and values of a tenant's prefix are the same in every one of its requests, and a replica that keeps them after the first request can skip the prefix in the second. @sec-prefix-reuse builds a careful data structure for this. Here the simplest form is enough: a dictionary from tenant to the KV cache of its prefix.
 
 {{< include _generated/code_c19_serve.html >}}
 
-If the tenant's prefix is in the dictionary the request is a **hit**: the cache is taken out and the model starts from it. Otherwise it is a **miss**, and the replica reads the whole prefix first. Either way the question goes in next, the first token comes out, and the rest are decoded one at a time as in @sec-kv. At the end the rows this request added are cut off again, so what goes back into the dictionary is the prefix alone.
+If the tenant's prefix is in the dictionary the request is a hit, as in @sec-prefix-reuse: the cache is taken out and the model starts from it. Otherwise it is a **miss**, and the replica reads the whole prefix first. Either way the question goes in next, the first token comes out, and the rest are decoded one at a time as in @sec-kv. At the end the rows this request added are cut off again, so what goes back into the dictionary is the prefix alone.
 
 Two choices in this code are deliberately modest.
 
 The first is `SLOTS = 6`: a replica keeps at most six prefixes and drops the one used longest ago when a seventh arrives. One kept prefix of this length occupies about {{< var c19.prefix_gb >}} GB for this small model, so an 80 GB GPU could hold far more. The limit is tight on purpose. A real service has thousands of tenants and a much larger model, and its replicas can keep only a small fraction of all prefixes. Six slots and two dozen tenants put this small experiment in the same position.
 
-The second is that a replica answers one request at a time. A production replica serves many sequences in the same pass, as the chapter on batching shows. Serving one at a time keeps the code short and makes waiting easy to reason about, and where batching would change a conclusion, the text says so.
+The second is that a replica answers one request at a time. A production replica serves many sequences in the same pass, as @sec-batching shows. Serving one at a time keeps the code short and makes waiting easy to reason about, and where batching would change a conclusion, the text says so.
 
 The first script starts one replica from nothing and times it.
 
@@ -112,7 +112,7 @@ Round robin does nothing wrong in this picture. It balances the load perfectly a
 
 Now the measurement. The second script starts one replica on every GPU and replays a recorded stretch of traffic once for each policy. There are {{< var c19.a100.route.tenants >}} tenants. Requests arrive at random moments, as independent users produce them, and a few tenants send much more than the rest. The arrival rate is set as a share of what the fleet could do if every request were a hit: a light load of {{< var c19.a100.route.light.load >}}% and a heavy one of {{< var c19.a100.route.heavy.load >}}%.
 
-Three terms first. A service promises its users a limit on the time to the first token, a **service level objective** or SLO, here {{< var c19.a100.route.slo_ms >}} ms. **Goodput** is the number of requests a second answered within that limit, the honest measure of a fleet, since a request answered too late was paid for and pleased nobody. And **p99**, the 99th percentile, is the time that only one request in a hundred exceeds.
+Three terms from @sec-measure first. A service promises its users a limit on the time to first token (TTFT), a service level objective or SLO, here {{< var c19.a100.route.slo_ms >}} ms. Goodput is the number of requests a second answered within that limit, the honest measure of a fleet, since a request answered too late was paid for and pleased nobody. And p99, the 99th percentile, is the time that only one request in a hundred exceeds.
 
 {{< include _generated/out_c19_routing.html >}}
 
@@ -150,7 +150,7 @@ On the {{< var spark.name >}}, which has one GPU, there is nothing to route betw
 
 Routing cannot help when there are simply too many requests. Suppose traffic arrives at one and a half times what the fleet can finish. The queues grow every second, each new request waits longer than the last, and it is still computed in full when its turn comes, long after its user stopped caring. The GPUs are completely busy and the goodput is close to zero.
 
-The way out is to refuse some requests at the door, at once, before they cost anything. This is **admission control**. A refused request gets an instant "too busy, try again shortly", a better experience than an answer that arrives too late, and every refusal shortens the wait of the requests behind it.
+The way out is to refuse some requests at the door, at once, before they cost anything. This is the admission control of @sec-scheduling. A refused request gets an instant "too busy, try again shortly", a better experience than an answer that arrives too late, and every refusal shortens the wait of the requests behind it.
 
 The simplest rule is a limit on the queue: when every replica already has a certain number of unfinished requests, the next request is refused. The limit used below is the strictest possible, one request, so a request is let in only if some replica is idle. This protects the fleet and it is blind. It refuses whoever arrives next, including tenants that did nothing to cause the overload. A tenant whose flood gets everyone else turned away is called a **noisy neighbour**.
 

@@ -6,7 +6,7 @@ A server that hands out cache memory on demand has made a promise it may not be 
 
 ## A promise the server cannot keep
 
-@sec-kv ended with a sum: the number of conversations a GPU can hold is the memory left after the weights, divided by the cache of one conversation. The chapter on paging then made that sum much kinder. Instead of setting aside room for the longest answer a request might produce, the server cuts its cache memory into small blocks and gives a sequence one block at a time, only when the previous one is full. Most answers stop long before their limit, so most of the room a cautious server would have set aside is never needed, and many more sequences fit.
+@sec-kv ended with a sum: the number of conversations a GPU can hold is the memory left after the weights, divided by the cache of one conversation. @sec-paging then made that sum much kinder. Instead of setting aside room for the longest answer a request might produce, the server cuts its cache memory into small blocks and gives a sequence one block at a time, only when the previous one is full. Most answers stop long before their limit, so most of the room a cautious server would have set aside is never needed, and many more sequences fit.
 
 Look closely at what that server does when a request arrives. It checks that the *prompt* fits and lets the request in. Nobody knows how long the answer will be, not even the model, until the token that ends it comes out. So the server has admitted the request on a bet: that by the time this sequence wants more blocks, some other sequence will have finished and given its blocks back.
 
@@ -34,9 +34,9 @@ There are only three things it can do, and @fig-c13-choices puts them side by si
 The three choices. Reserving avoids the problem by never over-committing. The other two let the pool run dry and then take one sequence out of it, either by forgetting its rows or by parking them in host memory.
 :::
 
-**Reserve.** Never make the bet. Admit a request only if blocks for its prompt *and* for the longest answer its limit allows can be set aside at once. Every admitted sequence is then certain to finish, and the pool can never run dry. The price is the one the chapter on paging set out to remove: much of what was set aside is never written, and requests that would have fitted wait at the door.
+**Reserve.** Never make the bet. Admit a request only if blocks for its prompt *and* for the longest answer its limit allows can be set aside at once. Every admitted sequence is then certain to finish, and the pool can never run dry. The price is the one @sec-paging set out to remove: much of what was set aside is never written, and requests that would have fitted wait at the door.
 
-**Preempt and recompute.** Make the bet, and when it fails, pick one running sequence, give its blocks to the others, and put it back in the waiting line. To **preempt** a sequence means exactly this: to stop it before it is done, against its will, so that something else can continue. Its keys and values are gone. When there is room again the server runs its prompt, and every token it had generated so far, through the model in one pass to build them again. That pass is a prefill, the same operation that @sec-intro timed, and its cost is GPU time.
+**Preempt and recompute.** Make the bet, and when it fails, pick one running sequence, give its blocks to the others, and put it back in the waiting line. To preempt a sequence, as @sec-scheduling put it, means exactly this: to stop it before it is done, against its will, so that something else can continue. Its keys and values are gone. When there is room again the server runs its prompt, and every token it had generated so far, through the model in one pass to build them again. That pass is a prefill, the same operation that @sec-intro timed, and its cost is GPU time.
 
 **Preempt and swap.** The same, except that before the blocks are given away their contents are copied out of GPU memory into the ordinary memory of the machine, usually called **host memory**. When there is room again they are copied back. Nothing is computed twice. The cost is the bytes of the cache travelling across the link between the two memories, once in each direction. The name **swapping** comes from operating systems, which do the same with the memory of a program that is not running.
 
@@ -58,7 +58,7 @@ The last lines of the two blocks show the only difference. Recompute computed {{
 The three-request example under the swap policy. Watch C leave in pass {{< var c13.tiny.out_pass >}}, and watch which blocks it comes back to.
 :::
 
-One detail deserves a second look. C does not return to the blocks it left. Those were given to A and B, and C takes whichever blocks happen to be free. Nothing in the model notices, because the model reads and writes through the sequence's block table, and the table now lists different numbers. The indirection that paging introduced to avoid waste is what makes swapping possible.
+One detail deserves a second look. C does not return to the blocks it left. Those were given to A and B, and C takes whichever blocks happen to be free. Nothing in the model notices, because the model reads and writes through the sequence's block table, and the table now lists different numbers. The indirection that @sec-paging introduced to avoid waste is what makes swapping possible.
 
 ## Who gives way, and how
 
@@ -109,11 +109,11 @@ In this small model the arithmetic is 64-bit, and a difference in the sixteenth 
 
 ## What coming back costs
 
-The costs of the two policies on a real model follow from things earlier chapters measured.
+The costs of the two policies on a real model follow from things @sec-intro and @sec-kv measured.
 
-To recompute a sequence of [S]{.dS} tokens is to prefill [S]{.dS} tokens, which @sec-intro timed: thousands of tokens per second, and still longer for a longer context.
+To recompute a sequence of [S]{.dS} tokens is to prefill [S]{.dS} tokens, which was timed there: thousands of tokens per second, and still longer for a longer context.
 
-To swap a sequence is to move its cache, and @sec-kv gave its size: for `{{< var model >}}`, {{< var mem.per_token_kb >}} KB for every token. The bytes cross once on the way out and once on the way back:
+To swap a sequence is to move its cache, whose size is the formula for cache bytes: for `{{< var model >}}`, {{< var mem.per_token_kb >}} KB for every token. The bytes cross once on the way out and once on the way back:
 
 $$\text{swap time} \approx \frac{2 * \text{cache bytes}}{\text{link speed}} \qquad \text{recompute time} \approx \frac{\dS}{\text{prefill speed}}$$
 
@@ -141,7 +141,7 @@ The grey bars are the same bytes sent through ordinary memory allocated at the m
 | 2,048 | {{< var c13.a100.cost.s2048.mb >}} MB | {{< var c13.a100.cost.s2048.recompute >}} ms | {{< var c13.a100.cost.s2048.pinned >}} ms | {{< var c13.spark.cost.s2048.recompute >}} ms | {{< var c13.spark.cost.s2048.pinned >}} ms |
 | 8,192 | {{< var c13.a100.cost.s8192.mb >}} MB | {{< var c13.a100.cost.s8192.recompute >}} ms | {{< var c13.a100.cost.s8192.pinned >}} ms | {{< var c13.spark.cost.s8192.recompute >}} ms | {{< var c13.spark.cost.s8192.pinned >}} ms |
 
-Two cautions go with this table, in which a swap is the copy out plus the copy back through pinned memory. These are times for one sequence on an idle machine: a recompute occupies the GPU's arithmetic, which every running sequence is waiting for, while a swap occupies the link and a slice of host memory. Which of those is scarce depends on the server. And a recompute does not always redo everything. If the start of the prompt is shared with other requests and its blocks are still in the pool, as the chapter on paging arranged, only the unshared rest is computed again.
+Two cautions go with this table, in which a swap is the copy out plus the copy back through pinned memory. These are times for one sequence on an idle machine: a recompute occupies the GPU's arithmetic, which every running sequence is waiting for, while a swap occupies the link and a slice of host memory. Which of those is scarce depends on the server. And a recompute does not always redo everything. If the start of the prompt is shared with other requests and its blocks are still in the pool, as @sec-paging arranged, only the unshared rest is computed again.
 
 Now look at the right-hand half of the table, because the {{< var spark.name >}} appears to swap even faster than the server.
 
@@ -167,7 +167,7 @@ The fourth script hands a server {{< var c13.a100.over.requests >}} requests at 
 Where the time of each run went on the {{< var a100.name >}}. The bars are drawn to the same scale, so a shorter bar is a queue cleared sooner.
 :::
 
-The number to judge an overloaded server by is its **goodput**: the tokens it delivers to users per second. Rows it computes twice cost time and are not goodput. All three policies deliver the same {{< var c13.a100.over.tokens >}} tokens, so goodput here is that count divided by the time the queue took.
+The number to judge an overloaded server by is a form of the goodput of @sec-measure: the tokens it delivers to users per second. Rows it computes twice cost time and are not goodput. All three policies deliver the same {{< var c13.a100.over.tokens >}} tokens, so goodput here is that count divided by the time the queue took.
 
 Reserving took {{< var c13.a100.over.reserve.seconds >}} seconds. It never preempted anybody, and it could only ever run {{< var c13.a100.over.reserve.batch >}} sequences in a pass on average, because each of them sat on blocks for an answer of the longest length its limit allowed. The two over-committing policies ran {{< var c13.a100.over.swap.batch >}} sequences in a pass out of the same pool and cleared the queue in {{< var c13.a100.over.recompute.seconds >}} and {{< var c13.a100.over.swap.seconds >}} seconds. A request also reached its first token sooner: {{< var c13.a100.over.swap.first >}} seconds for the median request under swap against {{< var c13.a100.over.reserve.first >}} under reserve, because the line moves faster.
 
@@ -213,11 +213,11 @@ At the other end, headroom that is too generous turns the server back into the c
 Tokens per second for the whole queue at each setting.
 :::
 
-This pattern is called **thrashing**, a name also taken from operating systems: a system so short of memory that it spends its time moving things in and out instead of doing work. It is a cascade, because the shortage causes the very thing that prolongs it. Each preemption adds a recompute or a copy, the extra work keeps every sequence in the pool for longer, and so the next shortage arrives sooner.
+This pattern is the thrashing of @sec-prefix-reuse in another place, a name also taken from operating systems: a system so short of memory that it spends its time moving things in and out instead of doing work. It is a cascade, because the shortage causes the very thing that prolongs it. Each preemption adds a recompute or a copy, the extra work keeps every sequence in the pool for longer, and so the next shortage arrives sooner.
 
 A harsher version of the same cascade is explained here and not measured. An engine with no preemption does not put a sequence out when memory is short. It asks the GPU for memory, is refused, and crashes with an out-of-memory error. Every request in flight is lost. The clients send their requests again, all at once, to a server that has just restarted. It admits them all, fills up faster than before, and falls over again. A second server behind the same load balancer inherits the traffic and follows it. One failed allocation has become an outage.
 
-The cure for both is **admission control**: decide at the door, not in the middle of an answer. It has three parts, and the scripts in this chapter contain the first two.
+The cure for both is the admission control of @sec-scheduling: decide at the door, not in the middle of an answer. It has three parts, and the scripts in this chapter contain the first two.
 
 - A fixed pool. All cache memory is taken from the GPU once, at start-up, and never grows. Running out is then not an error from the GPU but a condition the server sees in its own free list and handles, as the loop above does.
 - Headroom at admission, so that the bet is only made when the odds are good.
@@ -259,7 +259,7 @@ The {{< var spark.name >}} shows the same staircase for a different reason. Ther
 
 An engine can hide part of the wait by fetching the rows of the next layer while the current one computes. That overlap is not measured here.
 
-The other direction is by token: keep the rows of recent tokens on the GPU and the rows of old ones in host memory. For exact attention this is no better, since every step still needs every row. It only pays if most steps can do *without* the old rows, and attention that skips rows is no longer the same computation. That is the subject of the chapter on dropping tokens from the cache, and it changes the model's output, which nothing in this chapter does. Offloading by token is described here and not measured.
+The other direction is by token: keep the rows of recent tokens on the GPU and the rows of old ones in host memory. For exact attention this is no better, since every step still needs every row. It only pays if most steps can do *without* the old rows, and attention that skips rows is no longer the same computation. That is the subject of @sec-forget, and it changes the model's output, which nothing in this chapter does. Offloading by token is described here and not measured.
 
 ## Choosing among them
 

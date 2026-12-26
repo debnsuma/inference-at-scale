@@ -6,7 +6,7 @@ A model's weights are the largest fixed thing a server holds, and every token it
 
 ## The part of memory that never changes
 
-@sec-kv divided a GPU's memory into two parts. One is the KV cache, which belongs to a conversation and grows with every token. The other is the weights, which are loaded once and shared by everyone. The chapter on a smaller cache went after the first part and stored each cached number in 8 or 4 bits. This chapter does the same to the second.
+@sec-kv divided a GPU's memory into two parts. One is the KV cache, which belongs to a conversation and grows with every token. The other is the weights, which are loaded once and shared by everyone. @sec-smaller went after the first part and stored each cached number in 8 or 4 bits. This chapter does the same to the second.
 
 It is fair to ask why. The weights of `{{< var model >}}` take {{< var c14.speed.spark.f16.gb >}} GB, a small slice of a large machine. There are three reasons, and they grow with the model.
 
@@ -14,7 +14,7 @@ The first is whether the model fits at all. A model with seventy billion weights
 
 The second is what is left over. Every gigabyte the weights give back is a gigabyte for caches, and @sec-kv showed that caches decide how many people a machine can serve at once.
 
-The third is speed. The chapter on measuring found that a decode step for one sequence does very little arithmetic for each byte it touches, so its time is set by how fast the machine can bring bytes out of memory. The bytes it brings are the weights: all of them, once for every token. Halve them and, on a machine that is waiting for its memory, each step should take about half as long. Whether it does is one of the things this chapter measures, and the answer has two halves.
+The third is speed. @sec-measure found that a decode step for one sequence does very little arithmetic for each byte it touches, so its time is set by how fast the machine can bring bytes out of memory. The bytes it brings are the weights: all of them, once for every token. Halve them and, on a machine that is waiting for its memory, each step should take about half as long. Whether it does is one of the things this chapter measures, and the answer has two halves.
 
 ::: {#fig-c14-sizes}
 {{< include _generated/fig_c14_sizes.html >}}
@@ -22,13 +22,13 @@ The third is speed. The chapter on measuring found that a decode step for one se
 The weights of `{{< var model >}}` as held in memory in four formats, drawn to scale. The 8-bit and 4-bit bars keep the matrices of the model's blocks as integers and the rest in 16 bits. All four are measured, not computed.
 :::
 
-Storing a number in fewer bits than it was trained with is called **quantisation**. The model used here is published in 16-bit floats, and that is already a quantisation of the 32 bits most training arithmetic uses. The question is how much further it can go, to 8 bits and to 4, and what has to be decided along the way.
+Storing a number in fewer bits is the quantisation that @sec-smaller applied to the cache, and here the number is a weight, stored in fewer bits than it was trained with. The model used here is published in 16-bit floats, and that is already a quantisation of the 32 bits most training arithmetic uses. The question is how much further it can go, to 8 bits and to 4, and what has to be decided along the way.
 
 ## Rounding to a step
 
-The chapter on a smaller cache already introduced the basic move, so here it is briefly, with weights in place of keys.
+@sec-smaller already introduced the basic move, so here it is briefly, with weights in place of keys.
 
-Take four weights: 0.12, -0.03, 0.51 and -0.26. To store them in 4 bits each, there are only 16 different bit patterns to spend. Use 15 of them for the whole numbers from -7 to 7. The largest weight in size is 0.51, so let the integer 7 stand for 0.51. Then each integer step is worth 0.51 / 7 = 0.073. That number is the **step**, also called the scale.
+Take four weights: 0.12, -0.03, 0.51 and -0.26. To store them in 4 bits each, there are only 16 different bit patterns to spend. Use 15 of them for the whole numbers from -7 to 7. The largest weight in size is 0.51, so let the integer 7 stand for 0.51. Then each integer step is worth 0.51 / 7 = 0.073. That number is the step, also called the scale.
 
 To write a weight, divide it by the step and round: 0.12 becomes 2, -0.03 becomes 0, 0.51 becomes 7, -0.26 becomes -4. To read it back, multiply by the step: 0.146, 0, 0.51 and -0.291. What is stored is four small integers and one step. What was lost is the difference between each weight and its nearest level, which is never more than half a step.
 
@@ -55,7 +55,7 @@ The four weights of the example shared one step. A real matrix has millions of w
 
 The matrix used in this section is one from the middle of the model: {{< var c14.one.name >}}, with {{< var c14.one.out >}} rows and {{< var c14.one.in >}} columns, {{< var c14.one.millions >}} million weights. Each row of it produces one number of the layer's output, by multiplying the row with the input and adding up.
 
-The simplest choice is one step for the whole matrix, called **per-tensor** quantisation. Then the step is set by the single largest weight among all the millions. The trouble is the same one that the chapter on a smaller cache met with keys: a few entries are far larger than the rest. In this matrix a typical weight has a size of {{< var c14.one.typical >}}, and the largest is {{< var c14.one.matrix_peak >}}, {{< var c14.one.peak_over_typical >}} times as large. A grid that reaches the largest has almost no levels left where the typical weights are.
+The simplest choice is one step for the whole matrix, called **per-tensor** quantisation. Then the step is set by the single largest weight among all the millions. The trouble is the same one that @sec-smaller met with keys: a few entries are far larger than the rest. In this matrix a typical weight has a size of {{< var c14.one.typical >}}, and the largest is {{< var c14.one.matrix_peak >}}, {{< var c14.one.peak_over_typical >}} times as large. A grid that reaches the largest has almost no levels left where the typical weights are.
 
 The alternative is one step for every row, called **per-channel** quantisation, a channel being one output of the layer. A row whose weights are all small then gets a fine grid of its own, and a row with a large weight pays for it alone. The largest entry of a row in this matrix ranges from {{< var c14.one.row_min >}} to {{< var c14.one.matrix_peak >}}, with the middle row at {{< var c14.one.row_median >}}.
 
@@ -201,7 +201,7 @@ Until now the rounded weights were written back as 16-bit floats, which is right
 
 {{< include _generated/code_c14_quant_linear.html >}}
 
-At 4 bits two integers are packed into every byte, as the chapter on a smaller cache did for keys and values. The fifth script loads the model four times, in 32-bit floats, in the 16-bit floats it is published in, and with every matrix of the blocks replaced by this class at 8 and at 4 bits. For each it reports the bytes held, the time of a decode step with {{< var c14.speed.spark.context >}} tokens of context, and the time to prefill {{< var c14.speed.spark.prefill_tokens >}} tokens.
+At 4 bits two integers are packed into every byte, as @sec-smaller did for keys and values. The fifth script loads the model four times, in 32-bit floats, in the 16-bit floats it is published in, and with every matrix of the blocks replaced by this class at 8 and at 4 bits. For each it reports the bytes held, the time of a decode step with {{< var c14.speed.spark.context >}} tokens of context, and the time to prefill {{< var c14.speed.spark.prefill_tokens >}} tokens.
 
 {{< include _generated/out_c14_speed.html >}}
 
@@ -213,7 +213,7 @@ Tokens per second for one sequence on the {{< var spark.name >}}, by the format 
 
 Memory first. The model takes {{< var c14.speed.spark.f32.gb >}} GB in 32 bits, {{< var c14.speed.spark.f16.gb >}} GB in 16, {{< var c14.speed.spark.i8.gb >}} GB with 8-bit matrices and {{< var c14.speed.spark.i4.gb >}} GB with 4-bit ones. The last two steps are not quite halvings, because the table of token embeddings, which holds the other {{< var c14.whole.spark.rest >}}% of the model's weights, was left in 16 bits.
 
-Now the first two lines, where the GPU multiplies the stored format directly. Going from 32 bits to 16 halves the bytes a decode step has to read, and the step gets {{< var c14.speed.spark.f16_over_f32 >}} times faster. That is a real gain from nothing but smaller numbers, and it is less than twofold, because part of a decode step is fixed cost that has nothing to do with the weights. Prefill gains more, {{< var c14.speed.spark.prefill_f16_over_f32 >}} times. Prefill is limited by arithmetic, not by memory, and this GPU's 16-bit arithmetic is much faster than its 32-bit arithmetic.
+Now the first two lines, where the GPU multiplies the stored format directly. Going from 32 bits to 16 halves the bytes a decode step has to read, and the step gets {{< var c14.speed.spark.f16_over_f32 >}} times faster. That is a real gain from nothing but smaller numbers, and it is less than twofold, because part of a decode step is fixed cost that has nothing to do with the weights, the overhead that @sec-overhead goes after. Prefill gains more, {{< var c14.speed.spark.prefill_f16_over_f32 >}} times. Prefill is limited by arithmetic, not by memory, and this GPU's 16-bit arithmetic is much faster than its 32-bit arithmetic.
 
 Then the 8-bit and 4-bit lines. The memory falls and the time per token rises: the 8-bit model is {{< var c14.speed.spark.i8_slower >}} times slower than the 16-bit one, and the 4-bit model {{< var c14.speed.spark.i4_slower >}} times. The class above explains it. On every call it reads the small integers, writes a full 16-bit copy of the matrix into memory, and then the multiplication reads that copy. More bytes move for each token than in the 16-bit model, not fewer. The 4-bit version also has to pull every byte apart into two numbers.
 

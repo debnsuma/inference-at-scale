@@ -6,7 +6,7 @@ Every earlier chapter took one idea out of a serving system and studied it alone
 
 ## Pieces that have never met
 
-Think about how the ideas of this book have been tested so far. The KV cache of @sec-kv was measured on a single sequence with nobody else on the machine. The chapter on batching ran many sequences together, and gave each of them all the cache memory it asked for. The chapter on cache memory handed that memory out in blocks, to sequences that were not being scheduled by anything. The chapter on scheduling decided which tokens go into each pass, over a cache that was one fixed slot per conversation.
+Think about how the ideas of this book have been tested so far. The KV cache of @sec-kv was measured on a single sequence with nobody else on the machine. @sec-batching ran many sequences together, and gave each of them all the cache memory it asked for. @sec-paging handed that memory out in blocks, to sequences whose only schedule was the order they arrived in. @sec-scheduling decided which tokens go into each pass, over a cache that was one fixed slot per conversation.
 
 Each of those was the right experiment for its idea. But a server does not get to run one idea at a time. From the moment a request arrives, the queue, the scheduler, the memory allocator, the model, the choice of the next token and the connection back to the user are all at work on it, in the same loop, many times a second. And the pieces lean on each other. A scheduler can only admit a request if the allocator has memory for it. An allocator that wastes memory starves the batch. A batch that carries one long prompt freezes every stream. None of that shows while the pieces are apart.
 
@@ -18,11 +18,11 @@ A serving engine, however large, has the same six parts. It helps to name them b
 
 | Part | Its job | Where the book studied it |
 |---|---|---|
-| Queue | hold requests that have arrived and not yet started | the chapter on measuring inference |
-| Scheduler | decide who starts, and which tokens go into the next step | the chapters on batching and scheduling |
-| Block pool | hand out and take back cache memory | the chapter on cache memory |
+| Queue | hold requests that have arrived and not yet started | @sec-measure |
+| Scheduler | decide who starts, and which tokens go into the next step | @sec-batching and @sec-scheduling |
+| Block pool | hand out and take back cache memory | @sec-paging |
 | Model runner | push the chosen tokens through the layers, using the cache | @sec-kv |
-| Sampler | turn a row of scores into one token | the chapter on choosing the next token |
+| Sampler | turn a row of scores into one token | @sec-sampling |
 | Streamer | give each new token to the user who is waiting for it | @sec-intro |
 
 A request travels through them in that order, and then goes round the middle four once for every token of its answer. The engine in this chapter is a single class in one file, `engine.py`, with a `step` method that calls the parts in turn. Nothing in it is imported from an earlier chapter, and every listing below is cut from it.
@@ -75,21 +75,21 @@ The scheduler is two short methods. The first decides who starts.
 
 {{< include _generated/code_c18_admit.html >}}
 
-A request is admitted when three things hold: it has arrived, fewer than `max_running` requests are in progress, and the pool has enough free blocks for everything the request will ever store, its prompt and the longest answer it asked for. The last condition is a deliberate simplification. Reserving the whole need at the door means a request that has started can always finish. An engine that hands out blocks only as the answer grows fits more requests in, and must be ready to push one out when memory runs short. That trade belongs to the chapter on a cache that does not fit, and it is not measured here.
+A request is admitted when three things hold: it has arrived, fewer than `max_running` requests are in progress, and the pool has enough free blocks for everything the request will ever store, its prompt and the longest answer it asked for. The last condition is a deliberate simplification. Reserving the whole need at the door means a request that has started can always finish. An engine that hands out blocks only as the answer grows fits more requests in, and must be ready to push one out when memory runs short. That trade belongs to @sec-preempt, and it is not measured here.
 
 The `return` in the middle is a policy too: first come, first served. If the request at the head of the queue does not fit, nobody behind it is tried, even if a smaller one would fit. That is fair, and sometimes wasteful.
 
-The line at the top is the difference between two kinds of batching. With `continuous` off, the door opens only when nobody is in progress: a group enters together and the next group waits until the last of them has finished. That is static batching. With it on, a place freed by one request is taken by another within one step.
+The line at the top is the difference between two kinds of batching. With `continuous` off, the door opens only when nobody is in progress: a group enters together and the next group waits until the last of them has finished. That is the static batching of @sec-batching. With it on, a place freed by one request is taken by another within one step.
 
 The second method decides what goes through the model.
 
 {{< include _generated/code_c18_plan.html >}}
 
-Writers come first and each takes one token of the step's `token_budget`. What is left is `room`, and requests in prefill take from it in the order they were admitted, each as much as it still needs or as much as is left. With no budget, `room` is infinite and every prompt goes in whole. With a budget of 512 and six writers, a newcomer with a 3,000-token prompt gets 506 tokens of it read in this step and the rest over the following ones. That is chunked prefill, and it is one subtraction: the chunk size is whatever the budget leaves once the writers are served.
+Writers come first and each takes one token of the step's `token_budget`. What is left is `room`, and requests in prefill take from it in the order they were admitted, each as much as it still needs or as much as is left. With no budget, `room` is infinite and every prompt goes in whole. With a budget of 512 and six writers, a newcomer with a 3,000-token prompt gets 506 tokens of it read in this step and the rest over the following ones. That is the chunked prefill of @sec-scheduling, and it is one subtraction: the chunk size is whatever the budget leaves once the writers are served.
 
 ## The block pool: places, not slots
 
-The cache needs memory for the keys and values of every token of every request in progress, in every layer. The pool is how that memory is shared out. In this engine it is one long strip of **places** per layer, each place holding the key and the value of one token, with the strip cut into **blocks** of equal size.
+The cache needs memory for the keys and values of every token of every request in progress, in every layer. The pool is how that memory is shared out. In this engine it is one long strip of **places** per layer, each place holding the key and the value of one token, with the strip cut into blocks of equal size, as in @sec-paging.
 
 ::: {#fig-c18-places}
 {{< include _generated/fig_c18_places.html >}}
@@ -97,11 +97,11 @@ The cache needs memory for the keys and values of every token of every request i
 A pool of 8 blocks of 4 places. This request was given blocks 5 and 2, in that order. Its sixth token, token 5, lives in the second place of block 2.
 :::
 
-A request that is admitted receives a list of block numbers, its **block table**. The blocks need not be neighbours or in order: they are whatever was free. To find where token number `i` of the request lives, divide: `i // block` says which entry of the table, and `i % block` says how far into that block. In the figure, token 5 with blocks of 4 is entry 1 of the table, which is block 2, at offset 1, so place `2 * 4 + 1 = 9`.
+A request that is admitted receives a list of block numbers, its block table. The blocks need not be neighbours or in order: they are whatever was free. To find where token number `i` of the request lives, divide: `i // block` says which entry of the table, and `i % block` says how far into that block. In the figure, token 5 with blocks of 4 is entry 1 of the table, which is block 2, at offset 1, so place `2 * 4 + 1 = 9`.
 
 The engine does that division once, at admission, for every token the request could ever hold, and keeps the answer as the tensor `addr`. From then on, the cache of a request is the places `addr[0]` to `addr[cached - 1]`.
 
-One number, `block`, turns this pool into either of the two designs the book has met. Make a block as long as the longest sequence the server accepts, and every request needs exactly one block: that is a **slot cache**, where each request reserves room for the worst case and uses, usually, a small part of it. Make a block 16 tokens, and a request reserves what it will use, rounded up to the next 16: that is a **paged cache**. The memory is the same strip in both cases. What changes is how much of it a short request locks away from everybody else.
+One number, `block`, turns this pool into either of the two designs of @sec-paging. Make a block as long as the longest sequence the server accepts, and every request needs exactly one block: that is a **slot cache**, the slab of that chapter, where each request reserves room for the worst case and uses, usually, a small part of it. Make a block 16 tokens, and a request reserves what it will use, rounded up to the next 16: that is a **paged cache**. The memory is the same strip in both cases. What changes is how much of it a short request locks away from everybody else.
 
 ## The model runner
 
@@ -121,11 +121,11 @@ The model runner: the next `n` tokens of each of [B]{.dB} requests, in one batch
 
 Three things in this method deserve a comment.
 
-The same function serves prefill and decode. A decode step is the call with `n = 1` and many rows. A piece of a prompt is the call with one row and a large `n`, and each piece is a call of its own. The engine in the chapter on scheduling puts every token of a step into a single call and saves the fixed cost of the extra ones.
+The same function serves prefill and decode. A decode step is the call with `n = 1` and many rows. A piece of a prompt is the call with one row and a large `n`, and each piece is a call of its own. The engine in @sec-scheduling puts every token of a step into a single call and saves the fixed cost of the extra ones.
 
-There is no padding. The chapter on batching stacked the caches of a batch into a rectangle as wide as its longest sequence, and paid for the empty cells. Here the keys of a batch are one run, exactly as long as the tokens in it, and the mask says whose is whose. The price is that a query is scored against the keys of other requests too, only for the mask to discard the result. For a batch of writers that is little arithmetic. For a long prompt piece it would not be, which is one more reason each piece goes in alone.
+There is no padding. @sec-batching stacked the caches of a batch into a rectangle as wide as its longest sequence, and paid for the empty cells. Here the keys of a batch are one run, exactly as long as the tokens in it, and the mask says whose is whose. The price is that a query is scored against the keys of other requests too, only for the mask to discard the result. For a batch of writers that is little arithmetic. For a long prompt piece it would not be, which is one more reason each piece goes in alone.
 
-And the line `K[:, read]` copies. Every step, the keys and values of every token of every sequence in the batch are gathered out of the strip into a fresh tensor, so that an ordinary attention function can be given an ordinary tensor. That copy is the price of paging in plain PyTorch, and it is part of every time measured in this chapter. An attention kernel written for the purpose reads the blocks where they lie, as the chapter on attention kernels showed.
+And the line `K[:, read]` copies. Every step, the keys and values of every token of every sequence in the batch are gathered out of the strip into a fresh tensor, so that an ordinary attention function can be given an ordinary tensor. That copy is the price of paging in plain PyTorch, and it is part of every time measured in this chapter. An attention kernel written for the purpose reads the blocks where they lie, as @sec-attention-kernels showed.
 
 ## The sampler and the streamer
 
@@ -161,7 +161,7 @@ Every rule of the last few sections is in these six steps. In step 1 three reque
 
 The workload is {{< var c18.spark.lad.requests >}} requests arriving at random moments, {{< var c18.spark.lad.rate >}} per second on average, so that the last one arrives about {{< var c18.spark.lad.span_s >}} seconds after the first. Most have a prompt of 32 to 384 tokens. {{< var c18.spark.lad.long >}} of them have a long one, 1,024 to 2,048 tokens. Each asks for an answer of 16 to 48 tokens. In all there are {{< var c18.spark.lad.prompt_tokens >}} prompt tokens to read and {{< var c18.spark.lad.output_tokens >}} tokens to write. The workload comes from a fixed seed, so every run faces the same requests at the same moments.
 
-Every run also gets the same cache memory: {{< var c18.spark.lad.places >}} places, which for `{{< var model >}}` is about {{< var c18.spark.lad.cache_gb >}} GB. And every run is held to the same promise. A request counts as **good** if its first token came within {{< var c18.spark.lad.slo_ttft_s >}} seconds of its arrival and the rest of its answer came at {{< var c18.spark.lad.slo_tpot >}} ms per token or better. The number of good requests per second is the **goodput**, the measure from the chapter on measuring inference that refuses to count work nobody was happy with.
+Every run also gets the same cache memory: {{< var c18.spark.lad.places >}} places, which for `{{< var model >}}` is about {{< var c18.spark.lad.cache_gb >}} GB. And every run is held to the same promise. A request counts as **good** if its first token came within {{< var c18.spark.lad.slo_ttft_s >}} seconds of its arrival and the rest of its answer came at {{< var c18.spark.lad.slo_tpot >}} ms per token or better. The number of good requests per second is the goodput of @sec-measure, the measure that refuses to count work nobody was happy with.
 
 The six rungs are six sets of settings for the same class.
 
@@ -220,7 +220,7 @@ The last line of each block counts the answers that came out token for token the
 
 The {{< var a100.name >}} climbs the same ladder with different weights on the rungs. Three rows stand out.
 
-On the first two rungs its cache hardly matters: a token every {{< var c18.a100.lad.naive.tpot >}} ms without it and every {{< var c18.a100.lad.cache.tpot >}} ms with it. This is the closing lesson of @sec-kv again. That GPU pushes a few hundred tokens through this small model almost as quickly as one, so redoing them costs next to nothing. What remains is the fixed cost of a call, which is much the same on both machines.
+On the first two rungs its cache hardly matters: a token every {{< var c18.a100.lad.naive.tpot >}} ms without it and every {{< var c18.a100.lad.cache.tpot >}} ms with it. This is the lesson of the short contexts in @sec-kv again. That GPU pushes a few hundred tokens through this small model almost as quickly as one, so redoing them costs next to nothing. What remains is the fixed cost of a call, which is much the same on both machines.
 
 Chunked prefill is the second. On the Spark it took the worst pause from {{< var c18.spark.lad.continuous.pause >}} to {{< var c18.spark.lad.chunked.pause >}}. On the A100 the same rung moved it from {{< var c18.a100.lad.continuous.pause >}} to {{< var c18.a100.lad.chunked.pause >}}. There was little to gain there: with prompts read whole the worst pause was already only {{< var c18.a100.lad.continuous.pause >}}, because that GPU reads the longest prompt of the workload in the time of a few ordinary steps. Cutting it into pieces replaces one short stall with several calls that each pay the fixed cost.
 
@@ -296,11 +296,11 @@ The second is the text. Served one at a time, {{< var c18.spark.check.same_alone
 
 Two hundred lines cannot hold everything. Here is what a production engine such as vLLM has that this one does not. None of the items in this list was measured in this chapter.
 
-- **Blocks on demand, and preemption.** Handing out blocks as an answer grows fits more requests than reserving at the door, and needs a plan for the moment the pool runs dry. The chapter on a cache that does not fit builds one.
-- **Attention that reads blocks in place**, and one call per step. Both remove costs this engine pays on every step: the copy, and the fixed cost of each extra call.
-- **Sharing between requests.** Two requests that begin with the same system prompt could share the blocks that hold it. Nothing in this pool counts how many requests point at a block, which is what the chapter on reusing prefixes adds.
+- **Blocks on demand, and preemption.** Handing out blocks as an answer grows fits more requests than reserving at the door, and needs a plan for the moment the pool runs dry. @sec-preempt builds one.
+- **Attention that reads blocks in place**, as in @sec-attention-kernels, and one call per step, as in @sec-scheduling. Both remove costs this engine pays on every step: the copy, and the fixed cost of each extra call.
+- **Sharing between requests.** Two requests that begin with the same system prompt could share the blocks that hold it. Nothing in this pool counts how many requests point at a block, which is what the reference counts of @sec-paging add and the prefix tree of @sec-prefix-reuse builds on.
 - **Smarter queues.** Admission is first come, first served, with no priorities, no deadlines and no limit per user. A request too large for the pool waits for ever at the head of the queue, where a real server would refuse it at once.
-- **Everything around the model.** Turning text into tokens and back, a network server, cancelling a request whose user has gone away, constrained output, more than one GPU. Each is real work, and none of it changes the loop.
+- **Everything around the model.** Turning text into tokens and back, a network server, cancelling a request whose user has gone away, constrained output (@sec-sampling), more than one GPU (@sec-multi-gpu). Each is real work, and none of it changes the loop.
 
 The last point is the one to hold on to. The step in @fig-c18-step, admit, plan, run, sample, stream, is the step of every engine of this kind. What separates a small one from a large one is how well each part is made, and not what the parts are.
 

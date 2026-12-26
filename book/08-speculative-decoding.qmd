@@ -6,7 +6,7 @@ A large model writes one token per pass, and most of the GPU waits while it does
 
 ## One token per pass, and a GPU with time to spare
 
-@sec-intro measured an odd thing about decode. A pass that carries a single token through the model takes almost as long as one that carries a few hundred, because for so little arithmetic the time goes on fixed costs. A GPU that is decoding for one user is a large engine idling. Yet it cannot go faster, because token ten cannot be computed before token nine exists.
+@sec-intro measured an odd thing about decode. A pass that carries a single token through the model takes far longer than its share of a pass that carries a few hundred, because for so little arithmetic the time goes on fixed costs. A GPU that is decoding for one user is a large engine idling. Yet it cannot go faster, because token ten cannot be computed before token nine exists.
 
 The whole chapter hides in that last sentence. The model has to wait for token nine only because nobody knows what token nine is. Suppose a friend handed us a slip of paper saying "the next four tokens will be these". Then we could feed all four into the model in one pass, exactly as prefill feeds in a whole prompt. The model would return, for each of them, what *it* would have written at that place, and we could see whether the slip was right.
 
@@ -14,7 +14,7 @@ So the question worth measuring is how much more a pass costs when it carries se
 
 {{< include _generated/out_c08_verify_cost.html >}}
 
-Each line is one size of pass. Read the first figure on each line, the target with one conversation. One new token takes {{< var c08.spark.pass1 >}} ms. Sixteen take {{< var c08.spark.pass16 >}} ms, which is {{< var c08.spark.pass16_ratio >}} times the cost of one, not sixteen times. Leave the batch figures aside for the moment. The section on costs returns to them.
+Each line is one size of pass. Read the first figure on each line, the target with one conversation. One new token takes {{< var c08.spark.pass1 >}} ms. Sixteen take {{< var c08.spark.pass16 >}} ms, which is {{< var c08.spark.pass16_ratio >}} times the cost of one, not sixteen times. Leave the batch figures aside for the moment. @sec-c08-costs returns to them.
 
 ::: {#fig-c08-pass-cost}
 {{< include _generated/fig_c08_pass_cost.html >}}
@@ -98,7 +98,7 @@ So the precise statement is this. Greedy speculative decoding makes the same cho
 
 ## The sampling form
 
-Chat applications rarely decode greedily. They **sample**: the scores are turned into probabilities and the next token is drawn at random according to them. Now the target has no single choice to compare a guess with. It has a distribution, written $p$, and the draft has its own, $q$. We need a way to use tokens drawn from $q$ and still end up with tokens distributed exactly as $p$.
+Chat applications rarely decode greedily. They **sample**: the scores are turned into probabilities and the next token is drawn at random according to them, in the ways @sec-sampling describes. Now the target has no single choice to compare a guess with. It has a distribution, written $p$, and the draft has its own, $q$. We need a way to use tokens drawn from $q$ and still end up with tokens distributed exactly as $p$.
 
 The rule that achieves this has two parts. Let $x$ be the token the draft drew.
 
@@ -246,7 +246,7 @@ Five candidate tokens after the newest one, checked in a single pass of six toke
 
 The trick is the attention mask. The candidates are laid out in one sequence, and each is allowed to attend only to the cached text and to the tokens on its own path back to the root. Sibling branches are hidden from each other, as the future is hidden by the causal mask in @sec-kv. One pass then returns the target's choice after every node, and the round keeps the deepest path whose every token matches. A tree raises the chance that some guess survives each place, at the price of verifying more tokens per pass and of bookkeeping in the cache, which must keep only the rows of the winning path. This chapter does not measure it.
 
-## What it costs
+## What it costs {#sec-c08-costs}
 
 Every technique in this book trades something, and this one trades three things.
 
@@ -254,9 +254,9 @@ Every technique in this book trades something, and this one trades three things.
 
 **Wasted work.** Every rejected guess is a draft pass that produced nothing. When acceptance is low this waste is the whole bill, as the story prompt showed.
 
-**The idle capacity is only idle once.** The spare capacity this method lives on is the same capacity a server uses to decode for many users in one pass. Return to the batch figures of the first output. With {{< var c08.busy_batch >}} conversations sharing each pass, a pass that carries one token per conversation takes {{< var c08.spark.busy1 >}} ms, and one that carries 16 tokens per conversation takes {{< var c08.spark.busy16 >}} ms, {{< var c08.spark.busy16_ratio >}} times as long, where for a single conversation the two cost about the same. Each verifying pass now costs about as much as two ordinary ones, and the gains measured above shrink accordingly. The {{< var a100.name >}}, with far more arithmetic to spare, still verified that batch for {{< var c08.a100.busy16_ratio >}} times the cost of a one-token pass: how much capacity is idle depends on the hardware and on the load. Speculative decoding shortens each user's wait on a lightly loaded server. On a busy one it competes with the other users for the same arithmetic.
+**The idle capacity is only idle once.** The spare capacity this method lives on is the same capacity a server uses to decode for many users in one pass, the batching of @sec-batching. Return to the batch figures of the first output. With {{< var c08.busy_batch >}} conversations sharing each pass, a pass that carries one token per conversation takes {{< var c08.spark.busy1 >}} ms, and one that carries 16 tokens per conversation takes {{< var c08.spark.busy16 >}} ms, {{< var c08.spark.busy16_ratio >}} times as long, where for a single conversation the two cost about the same. Each verifying pass now costs about as much as two ordinary ones, and the gains measured above shrink accordingly. The {{< var a100.name >}}, with far more arithmetic to spare, still verified that batch for {{< var c08.a100.busy16_ratio >}} times the cost of a one-token pass: how much capacity is idle depends on the hardware and on the load. Speculative decoding shortens each user's wait on a lightly loaded server. On a busy one it competes with the other users for the same arithmetic.
 
-A batch adds a second difficulty that a single conversation never meets. In one round, one conversation may keep all of its guesses and its neighbour none. Their caches then need different lengths, while a batched cache is one tensor with one length. An engine has to pad the short rows and mask the padding, or keep the cache in per-conversation blocks, and it has to decide per conversation, from the acceptance it has seen so far, whether guessing is still worth a share of the pass. Speculation across a batch of conversations is not measured here; the single-conversation numbers above are its best case.
+A batch adds a second difficulty that a single conversation never meets. In one round, one conversation may keep all of its guesses and its neighbour none. Their caches then need different lengths, while a batched cache is one tensor with one length. An engine has to pad the short rows and mask the padding, or keep the cache in per-conversation blocks, as @sec-paging does, and it has to decide per conversation, from the acceptance it has seen so far, whether guessing is still worth a share of the pass. Speculation across a batch of conversations is not measured here; the single-conversation numbers above are its best case.
 
 ## Check yourself
 

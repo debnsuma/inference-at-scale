@@ -24,7 +24,7 @@ Most explanations of inference stop at the idea. This one connects every idea to
 
 ## How to read it
 
-Read a chapter with a terminal open. Each one ends with the commands that reproduce its numbers. The code lives in the same repository as the book, one folder per chapter.
+Read a chapter with a terminal open. Each one ends with the commands that reproduce its numbers. The code lives in a repository of its own, one folder per chapter.
 
 You need Python, a little PyTorch, and a rough idea of what a transformer is. The parts of the transformer that matter for inference are explained again where they are needed.
 

@@ -16,7 +16,7 @@ It is natural to imagine that a language model reads a question, thinks, and the
 
 "What comes next" is not a whole sentence, and often not even a whole word. Text is first cut into **tokens**. A token is a common word, or a piece of a longer or rarer word, or a punctuation mark. The model has a fixed list of all the tokens it knows, called its **vocabulary**, with [V]{.dV} entries. For the model used in this book [V]{.dV} is about 150,000.
 
-When the model is handed some text, its output is not a token. It is a score for *every* token in the vocabulary: [V]{.dV} numbers, which say how well each token would fit as the next one. These scores are called **logits**. Turning them into probabilities gives something like "*blue* 62%, *red* 3%, *because* 1%," and so on down the list. One token is then picked from that list. The simplest rule, used throughout this chapter, is to take the most likely one, which is called **greedy** decoding. Chat applications usually pick with some randomness instead, so that the same question does not always produce the same answer, but the machinery underneath is identical.
+When the model is handed some text, its output is not a token. It is a score for *every* token in the vocabulary: [V]{.dV} numbers, which say how well each token would fit as the next one. These scores are called **logits**. Turning them into probabilities gives something like "*blue* 62%, *red* 3%, *because* 1%," and so on down the list. One token is then picked from that list. The simplest rule, used throughout this chapter, is to take the most likely one, which is called **greedy** decoding. Chat applications usually pick with some randomness instead (@sec-sampling), so that the same question does not always produce the same answer, but the machinery underneath is identical.
 
 Now comes the step that shapes everything else. The token that was picked is glued onto the end of the text, and the model is asked the same question again: given all of this, what comes next? The answer you read on screen is that single act of prediction, repeated once for every token. A model that works this way is called **autoregressive**: each thing it produces becomes part of the input for the next.
 
@@ -35,7 +35,7 @@ One request from prompt to answer, and the loop that carries it out.
 Take the blocks in order.
 
 1. **Tokenize.** The prompt is cut into tokens and each token is replaced by its position in the vocabulary, a plain integer. From this point on the model sees numbers, not letters. The prompt used here becomes {{< var spark.ch1.prompt_tokens >}} tokens once the chat formatting is added around the question.
-2. **Prefill.** All of those tokens go through the model together, in a single pass. The model produces one row of scores for every token position, because that is how it is built, but only the last row answers the question we care about: what follows the whole prompt? This first pass has a name, **prefill**, because besides producing the first prediction it fills a store of intermediate results that later steps will reuse. The next chapter is about that store.
+2. **Prefill.** All of those tokens go through the model together, in a single pass. The model produces one row of scores for every token position, because that is how it is built, but only the last row answers the question we care about: what follows the whole prompt? This first pass has a name, **prefill**, because besides producing the first prediction it fills a store of intermediate results that later steps will reuse. @sec-kv is about that store.
 3. **Pick the next token.** The script takes the highest score in the last row.
 4. **Show it.** The token is turned back into text and printed immediately. Nothing stops us from sending a token to the user the moment it exists, and this is why answers appear to be typed out. Streaming is not a visual effect. It is the natural shape of the computation.
 5. **Decode.** The new token goes back into the model, which predicts the one after it. Steps 3 to 5 repeat until the model produces a special token that means "I am finished," or until a length limit is reached.
@@ -46,9 +46,9 @@ Now run it. The first time, the model is downloaded, which takes a minute or two
 
 {{< include _generated/out_first_generation.html >}}
 
-The answer arrives a few characters at a time, and then the script reports how long things took. Those timings are the subject of the next section.
+The answer arrives a few characters at a time, and then the script reports how long things took. Those timings are the subject of @sec-c01-feels.
 
-## What the user feels
+## What the user feels {#sec-c01-feels}
 
 Suppose you are the person who asked the question. You do not experience "the model ran for a second." You experience two separate things. First there is a pause in which nothing happens. Then text begins to flow, at some pace. A short pause followed by a slow trickle feels very different from a long pause followed by a burst, even when both take the same total time. So the speed of a language model is described with two numbers, not one.
 
@@ -99,7 +99,7 @@ The reason is in how the work can be arranged.
 
 **Decode is sequential.** Token ten cannot be computed until token nine exists, because token nine is part of its input. No amount of hardware changes that. So each decode pass carries one token through the model, and for that one token the GPU still has to walk through every layer and touch every one of the model's weights, {{< var spark.ch1.weights_gb >}} GB of them here. There is very little arithmetic to do for a single token, so the pass is dominated by fixed costs: moving weights out of memory, and the bookkeeping of launching thousands of small operations one after another. A GPU doing decode for one user is a very large engine idling.
 
-That idle capacity is the opening that serving systems exploit. If decoding for one user leaves most of the GPU unused, then decoding for many users in the same pass costs little extra time. Much of inference at scale is about filling that spare capacity without making any single user wait.
+That idle capacity is the opening that serving systems exploit. If decoding for one user leaves most of the GPU unused, then decoding for many users in the same pass costs little extra time, which is the batching of @sec-batching. Much of inference at scale is about filling that spare capacity without making any single user wait.
 
 Before moving on, notice something that did *not* happen. A decode step with 8,192 tokens of context cost nearly the same as one with 128. The model has to take the whole context into account to choose the next token, so why is a step not sixty times slower when the context is sixty times longer? It would be, if nothing were done about it. The reason it is not is called the KV cache, and @sec-kv takes it apart.
 

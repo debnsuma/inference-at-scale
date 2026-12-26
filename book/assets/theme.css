@@ -64,7 +64,11 @@ figure.quarto-float figcaption .quarto-float-caption-label, .quarto-float-captio
 .ias-cap { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 7px 12px; background: var(--ink); color: var(--bg); font-family: var(--font-mono); font-size: 0.72rem; }
 .ias-scope { color: var(--cached); }
 .ias-listing { font-family: var(--font-mono); font-size: 0.78rem; line-height: 1.8; padding: 10px 0; overflow-x: auto; }
-.ias-line { display: flex; white-space: pre; padding-right: 14px; border-left: 4px solid transparent; min-width: max-content; }
+.ias-line { display: flex; white-space: pre-wrap; padding-right: 14px; border-left: 4px solid transparent; }
+/* A long line wraps under itself, so no code is ever hidden behind the edge of a card. */
+.ias-listing { text-align: left; }
+.ias-src { flex: 1; min-width: 0; overflow-wrap: anywhere; text-align: left; }
+.ias-ln, .ias-tag { flex: none; }
 .ias-line[data-step]:not([data-step="0"]) { cursor: pointer; }
 .ias-ln { color: var(--mute); min-width: 3.2em; text-align: right; padding-right: 0.9em; user-select: none; }
 .ias-tag { display: inline-block; width: 1.5em; height: 1.5em; line-height: 1.5em; margin: 0.15em 0.8em 0 0; border-radius: 50%; background: var(--ink); color: var(--bg); text-align: center; font-size: 0.68rem; font-weight: 600; flex: none; }
@@ -77,7 +81,7 @@ figure.quarto-float figcaption .quarto-float-caption-label, .quarto-float-captio
 .t-kw { color: var(--syn-kw); font-weight: 600; } .t-fn { color: var(--syn-fn); } .t-str { color: var(--syn-str); }
 .t-num { color: var(--syn-num); } .t-com { color: var(--syn-com); font-style: italic; } .t-self { color: var(--syn-self); }
 .ias-code, .ias-term { margin: 0.4rem 6px 1.6rem 0; }
-.ias-term pre { margin: 0; padding: 0.8rem 1rem; font-family: var(--font-mono); font-size: 0.76rem; line-height: 1.6; background: var(--surface); color: var(--ink); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 0; }
+.ias-term pre { margin: 0; padding: 0.8rem 1rem; font-family: var(--font-mono); font-size: 0.72rem; line-height: 1.6; background: var(--surface); color: var(--ink); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 0; }
 .ias-term .ias-cap span:first-child { color: var(--cached); }
 .ias-term .ias-scope { color: var(--bg); }
 .ias-panel .ias-code { margin: 0; }

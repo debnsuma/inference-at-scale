@@ -8,7 +8,7 @@ A language model never writes a word. It hands back a row of scores, one for eve
 
 Every loop in this book so far has contained the same quiet line. In @sec-intro it was `out.logits[:, -1].argmax(-1)`: take the last row of scores and keep the position of the largest one. The model produced the scores. That one line produced the token.
 
-The last row has one number for each token in the vocabulary, a length this book writes as [V]{.dV}. For `{{< var model >}}` that is {{< var c16.vocabulary >}} numbers, on every step, for every sequence in the batch. The numbers are **scores**, usually called *logits*. A bigger score means the model finds that token a better continuation, but scores are not probabilities: they can be negative, and they do not add up to anything in particular.
+The last row has one number for each token in the vocabulary, a length this book writes as [V]{.dV}. For `{{< var model >}}` that is {{< var c16.vocabulary >}} numbers, on every step, for every sequence in the batch. The numbers are the scores that @sec-intro called logits. A bigger score means the model finds that token a better continuation, but scores are not probabilities: they can be negative, and they do not add up to anything in particular.
 
 ::: {#fig-c16-last-row}
 {{< include _generated/fig_c16_last_row.html >}}
@@ -40,7 +40,7 @@ This is **sampling**. The rules in the first half of the chapter are ways of edi
 
 ## Greedy, and why it is not enough
 
-**Greedy** decoding skips the draw and takes the top score every time. It is cheap and repeatable, which is why the timing chapters of this book use it, and for a question with one right answer it is usually what you want.
+Greedy decoding, the rule @sec-intro started with, skips the draw and takes the top score every time. It is cheap and repeatable, which is why the timing measurements of this book use it, and for a question with one right answer it is usually what you want.
 
 Its weakness shows on open-ended text. Once a phrase has appeared, the model finds it more likely to appear again, greedy picks it again, and the loop feeds itself. The script `02_generate.py` writes {{< var c16.gen.tokens >}} tokens after the same prompt with seven different rules. Read the first block now, and keep the others in view for the sections that follow.
 
@@ -138,7 +138,7 @@ The first line of `filter_scores` widens the model's 16-bit scores to 32 bits, b
 
 ## What a sampler costs
 
-The sampler runs once per decode step, so its time adds directly to the time per output token of every request in the batch. The script `03_sampler_cost.py` runs a real decode step of `{{< var model >}}` with 256 tokens of context, keeps the scores it produced, and times each sampler on them, for one sequence and for a batch of 32.
+The sampler runs once per decode step, so its time adds directly to the time per output token (TPOT) of every request in the batch. The script `03_sampler_cost.py` runs a real decode step of `{{< var model >}}` with 256 tokens of context, keeps the scores it produced, and times each sampler on them, for one sequence and for a batch of 32.
 
 {{< include _generated/out_c16_sampler_cost.html >}}
 
@@ -226,7 +226,7 @@ With the short context the same reorder takes {{< var c16.beam.s256_w8.reorder >
 
 The beams of one request all begin with the same prompt, and most share a stretch of written text as well. Their keys and values for those shared tokens are not merely similar. They are identical, for the reason @sec-kv gave: a token's key and value depend only on the tokens before it.
 
-The chapter on cache memory built a cache out of fixed-size blocks, with a table per sequence saying which blocks it uses, and let several sequences point at the same block until one of them writes to it. Beams are the ideal customer for that design. A beam that extends a parent copies the parent's short table of block numbers, not its keys and values.
+@sec-paging built a cache out of fixed-size blocks, with a block table per sequence saying which blocks it uses, and let several sequences point at the same block until one of them writes to it. Beams are the ideal customer for that design. A beam that extends a parent copies the parent's short table of block numbers, not its keys and values.
 
 The script does not build that cache again. It counts what such a cache would hold, from the token sequences of the real beams: two beams can share a block of {{< var c16.beam.block >}} tokens exactly when every token up to the end of that block is the same in both.
 
@@ -316,7 +316,7 @@ Working the mask out on the spot takes {{< var c16.con.slow >}} ms per step, bes
 
 Looked up in the table, the same mask takes {{< var c16.con.fast >}} ms, which is {{< var c16.con.fast_pct >}}% of the pass and {{< var c16.con.speedup >}} times faster than the walk. For the batch of {{< var c16.con.samples >}} it takes {{< var c16.con.batch_mask >}} ms beside a pass of {{< var c16.con.batch_step >}} ms. The script checks that both ways produce the same text.
 
-The table is not free. Building it took {{< var c16.con.compile_s >}} seconds, the time of many decode steps, and it occupies {{< var c16.con.table_mb >}} MB as written here, with a full-size integer for every entry. A server therefore compiles each grammar once and keeps the result, so the second request with the same schema pays nothing. The first request with a new schema pays the compile time in its time to first token.
+The table is not free. Building it took {{< var c16.con.compile_s >}} seconds, the time of many decode steps, and it occupies {{< var c16.con.table_mb >}} MB as written here, with a full-size integer for every entry. A server therefore compiles each grammar once and keeps the result, so the second request with the same schema pays nothing. The first request with a new schema pays the compile time in its time to first token (TTFT).
 
 This small machine cannot describe nesting. Real JSON allows objects inside objects to any depth, and tracking that needs a stack as well as a state, so one table row per state is no longer enough. Engines handle this with more elaborate precomputation, whose cost per step is not measured in this chapter. The principle carries over: walk the vocabulary ahead of time, and leave only a lookup in the decode loop.
 

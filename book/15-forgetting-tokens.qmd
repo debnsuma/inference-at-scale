@@ -10,7 +10,7 @@ Every way of shrinking the KV cache met so far keeps a row for every token and m
 
 $$\text{cache bytes} = 2 * \dL * \dHkv * \dd * \dS * \text{bytes per value}$$
 
-Look at it as a list of things that could be made smaller. The number of layers [L]{.dL}, the number of key and value heads, and the head width [d]{.dd} belong to the model. They are chosen when the model is designed, and the chapters on a smaller cache per token showed what can still be done about them and about the bytes each value occupies. The chapter on paged blocks changed how the memory is handed out, not how much of it is needed.
+Look at it as a list of things that could be made smaller. The number of layers [L]{.dL}, the number of key and value heads, and the head width [d]{.dd} belong to the model. They are chosen when the model is designed, and @sec-smaller showed what can still be done about the key and value heads and about the bytes each value occupies. The paged blocks of @sec-paging changed how the memory is handed out, not how much of it is needed.
 
 One factor is left, and it is the only one that keeps growing while the model runs: [S]{.dS}, the number of tokens so far. Every other number in the formula is fixed for the life of a conversation. [S]{.dS} goes up by one with every token read or written, and nothing in the cache of @sec-kv ever brings it down.
 
@@ -22,12 +22,12 @@ The memory formula of @sec-kv for `{{< var model >}}`. Every factor but one is f
 
 So ask the obvious question. Does the model need *all* of those rows? A person two thousand words into a report does not hold every word in mind. They remember the last few lines well, a handful of names and numbers from earlier, and the gist of the rest. If a model works in a similar way, most rows of the cache are paid for and hardly used.
 
-Everything in @sec-kv came with a guarantee: the cache stores results, it does not approximate them, and the text that comes out is identical. That guarantee ends here. A row that has been deleted can no longer be looked at, and a model that cannot look at something may choose a different next token. Dropping rows is the first technique in this part of the book that is **lossy**: it changes the answer.
+Everything in @sec-kv came with a guarantee: the cache stores results, it does not approximate them, and the text that comes out is identical. That guarantee ends here. A row that has been deleted can no longer be looked at, and a model that cannot look at something may choose a different next token. Like storing the cache in fewer bits in @sec-smaller, dropping rows is **lossy**: it changes the answer.
 
 Saving memory this way takes a few lines of code. The work is in finding out how much of the answer changes, and which rows can go with the least damage. Two numbers describe the damage throughout.
 
 - **Next-token agreement.** Feed the same text to the model twice, once with the full cache and once with a reduced one, and at every position ask each for its most likely next token. Agreement is the share of positions where the two choices are the same.
-- **Perplexity.** At every position, look at the probability the model gave to the token that really came next in the text. Perplexity summarises those probabilities as, roughly, the number of tokens the model was hesitating between. A model that is sure and right scores near 1. A model choosing blindly among a thousand tokens scores 1,000. Lower is better, and unlike agreement it notices when confidence erodes even though the first choice survives.
+- Perplexity, the measure @sec-weights used to judge a quantised model. At every position, look at the probability the model gave to the token that really came next in the text. Perplexity summarises those probabilities as, roughly, the number of tokens the model was hesitating between. A model that is sure and right scores near 1. A model choosing blindly among a thousand tokens scores 1,000. Lower is better, and unlike agreement it notices when confidence erodes even though the first choice survives.
 
 All measurements use one document of {{< var c15.tokens >}} tokens that ships with the code: a short story about three ferries in a harbour, written so that names and details introduced in the first paragraphs matter again much later.
 
@@ -273,7 +273,7 @@ The first is the one this chapter has been measuring: the answer changes, and it
 
 The second is that forgetting cannot be undone cheaply. A dropped row is not stored anywhere. If the conversation turns back to something that was forgotten, the only way to get its row again is to run the original text through the model once more.
 
-The third is bookkeeping. Positions must be tracked by hand, as the first script showed. A score-based rule needs the attention weights and a running total for every row in every layer. And rows dropped from the middle of a cache leave holes. A system that stores the cache in fixed blocks, as in the chapter on paged blocks, gets a block back only when every row in it is gone, so scattered forgetting frees less memory than the row count suggests. A sliding window frees rows in the order they were written and does not have this problem. The effect on blocks is explained here and not measured.
+The third is bookkeeping. Positions must be tracked by hand, as the first script showed. A score-based rule needs the attention weights and a running total for every row in every layer. And rows dropped from the middle of a cache leave holes. A system that stores the cache in fixed blocks, as in @sec-paging, gets a block back only when every row in it is gone, so scattered forgetting frees less memory than the row count suggests. A sliding window frees rows in the order they were written and does not have this problem. The effect on blocks is explained here and not measured.
 
 One last point puts the chapter in perspective. Everything here was done to a model trained with the full view of its context, with rows taken away after the fact. Some models are instead *trained* with a window in some or all of their layers, so that each token only ever looks a fixed distance back. Such a model loses nothing when its cache is capped at that window, because it was never looking further. That is decided at training time. It is described here and not measured, since the model used in this book was not trained that way.
 

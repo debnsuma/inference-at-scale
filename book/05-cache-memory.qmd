@@ -136,11 +136,11 @@ With blocks, {{< var c05.paged.data >}}% of the pool holds keys and values, agai
 
 The two lines about evictions are the price. A slab is a promise: once a sequence is admitted, memory for its longest possible answer is guaranteed. Blocks make no such promise. The server admits a request when its *prompt* fits, and hopes that by the time the answer has grown, others will have finished. This is **over-commitment**, the same bet an airline makes when it sells more seats than the plane has. Usually it pays. When it does not, a running sequence asks for a block and the pool is empty.
 
-The loop below is what happens then. The newest sequence is evicted: its blocks are freed, and its request goes back to the front of the queue to start again later.
+The loop below is what happens then. The newest sequence is evicted, which a scheduler calls preempting it: its blocks are freed, and its request goes back to the front of the queue to start again later.
 
 {{< include _generated/code_c05_grow.html >}}
 
-In this run that happened {{< var c05.paged.preempted >}} times, and {{< var c05.paged.redone >}} token rows had to be computed a second time, which is {{< var c05.paged.redone_pct >}}% of the tokens generated. The server keeps a small share of its blocks back as headroom so that this stays rare, and that headroom is the "free" slice in @fig-c05-shares. Lower it and more sequences fit, but more of them are thrown out half-finished. An engine can also move an evicted sequence's blocks out to ordinary memory and bring them back when there is room, which trades the recomputation for two copies.
+In this run that happened {{< var c05.paged.preempted >}} times, and {{< var c05.paged.redone >}} token rows had to be computed a second time, which is {{< var c05.paged.redone_pct >}}% of the tokens generated. The server keeps a small share of its blocks back as headroom so that this stays rare, and that headroom is the "free" slice in @fig-c05-shares. Lower it and more sequences fit, but more of them are thrown out half-finished. An engine can also move an evicted sequence's blocks out to ordinary memory and bring them back when there is room, which trades the recomputation for two copies, a choice that @sec-preempt measures.
 
 These counts are a ceiling set by memory, as in @sec-kv: they assume the GPU can compute a step for that many sequences without slowing down. So the last check uses real tokens. A small transformer with random weights serves {{< var c05.spark.eng.requests >}} requests out of a pool of blocks on the GPU, once with each policy, and the script compares every answer and times every pass.
 
@@ -177,7 +177,7 @@ One case needs care. Suppose the system prompt is 50 tokens and blocks hold 16. 
 
 {{< include _generated/code_c05_copy.html >}}
 
-Those are the two lines of `append` that mention a shared tail. Full blocks are never written to again, so they are never copied. At most one block per user ever is. The same mechanism serves a client who asks for several different answers to one prompt, and a beam search that keeps several candidate continuations alive: the common part is stored once, and each branch forks it.
+Those are the two lines of `append` that mention a shared tail. Full blocks are never written to again, so they are never copied. At most one block per user ever is. The same mechanism serves a client who asks for several different answers to one prompt, and a beam search (@sec-sampling) that keeps several candidate continuations alive: the common part is stored once, and each branch forks it.
 
 The script first checks the mechanism on the small model: {{< var c05.share.users >}} users with different questions after the same {{< var c05.share.system >}} tokens, answered from private copies and then from a shared prefix.
 
@@ -205,7 +205,7 @@ For a single user, sharing saves nothing, and in fact costs one block: the copy 
 
 In the script above, the server was handed its prefix. A real server is not. Requests arrive as plain token ids, and it is up to the server to notice that a new prompt begins like something already in the pool. The richest source of such repeats is not even the system prompt. It is the conversation itself: every turn of a chat sends the whole conversation so far, so everything except the newest question was computed one turn ago.
 
-Two kinds of index are used to find these repeats.
+Two kinds of index are used to find these repeats, and @sec-prefix-reuse builds the second into a cache of real keys and values.
 
 **Hashes of blocks.** Give every full block a key computed from its own tokens and from the key of the block before it.
 
@@ -266,7 +266,7 @@ Gathering made the step about {{< var c05.spark.read.b16.ratio >}} times as slow
 | blocks of 16 | {{< var c05.spark.read.b16.ms >}} ms | {{< var c05.spark.read.b16.ratio >}}x | {{< var c05.a100.read.b16.ms >}} ms | {{< var c05.a100.read.b16.ratio >}}x |
 | blocks of 256 | {{< var c05.spark.read.b256.ms >}} ms | {{< var c05.spark.read.b256.ratio >}}x | {{< var c05.a100.read.b256.ms >}} ms | {{< var c05.a100.read.b256.ratio >}}x |
 
-A serving engine built around paging does not gather. Its attention kernel is written to take the block table as an input and walk it, reading each block where it lies, so that the extra cost is a jump to a new address once per block instead of a copy of everything. That kernel is real engineering work, which is why the technique is named after attention and not after an allocator. The measurement above is the price of doing without one, and every decode pass of the serving run paid it.
+A serving engine built around paging does not gather. Its attention kernel is written to take the block table as an input and walk it, reading each block where it lies, so that the extra cost is a jump to a new address once per block instead of a copy of everything (@sec-attention-kernels builds such a read). That kernel is real engineering work, which is why the technique is named after attention and not after an allocator. The measurement above is the price of doing without one, and every decode pass of the serving run paid it.
 
 **The size of a block is a compromise.** The other half of the same script serves the long queue from blocks of six different sizes.
 

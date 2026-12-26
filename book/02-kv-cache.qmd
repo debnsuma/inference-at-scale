@@ -6,7 +6,7 @@ Left to itself, a language model rereads everything it has written before adding
 
 ## A loop that repeats itself
 
-The previous chapter ended on a puzzle. To choose the next token, the model must take the whole conversation so far into account. Yet a decode step with eight thousand tokens of context took about as long as one with a hundred. Something is saving the model from redoing its work. To appreciate what, it helps to first see the work being redone.
+@sec-intro ended on a puzzle. To choose the next token, the model must take the whole conversation so far into account. Yet a decode step with eight thousand tokens of context took about as long as one with a hundred. Something is saving the model from redoing its work. To appreciate what, it helps to first see the work being redone.
 
 So set the trick aside and generate text in the plainest way possible. Hand the model the sequence. Take its prediction for the next token. Glue that token onto the end. Hand the model the longer sequence, and continue.
 
@@ -132,13 +132,13 @@ With attention able to reuse its past, the generation loop takes on a new shape,
 Generation with a KV cache. The prompt is processed once. After that, each step feeds in one token together with the cache.
 :::
 
-The first call runs the whole prompt through the model and, as a by-product, fills the cache. That is **prefill**, and now the name makes sense. Every later call passes in a single token along with the cache, and receives the scores for the next token and a cache that is one row longer. That is **decode**. The two phases that looked like two different workloads in the previous chapter are simply the two halves of this loop.
+The first call runs the whole prompt through the model and, as a by-product, fills the cache. That is prefill, and now the name makes sense. Every later call passes in a single token along with the cache, and receives the scores for the next token and a cache that is one row longer. That is decode. The two phases that looked like two different workloads there are simply the two halves of this loop.
 
 There is one claim here that should not be taken on trust. A cache stores results. It does not approximate them. So generating with a cache must give *exactly* the same text as generating without one. The next script checks this by generating 48 tokens both ways and comparing.
 
 {{< include _generated/out_equivalence.html >}}
 
-The tokens are identical. The scores behind them differ only in the last digits, which is ordinary floating-point rounding: the same arithmetic done in a different order. And the model did {{< var tiny.eq_ratio >}} times less work. The same comparison runs as an automated test every time the code in this repository changes, so the claim cannot quietly stop being true.
+The tokens are identical. The scores behind them differ only in the last digits, which is ordinary floating-point rounding: the same arithmetic done in a different order. And the model did {{< var tiny.eq_ratio >}} times less work. The same comparison runs as an automated test every time the code in the code repository changes, so the claim cannot quietly stop being true.
 
 ## What it buys: time per token
 
@@ -152,7 +152,7 @@ Counting positions in a toy model is a prediction. Now measure the real thing. T
 Without the cache, each token costs more the longer the context is. With it, the cost stays nearly flat. Measured on the {{< var spark.name >}}.
 :::
 
-Read the "without the cache" lines from top to bottom. Every time the context doubles, the time for one token roughly doubles too. At 8,192 tokens each new token takes most of a second, which would make a chat unusable. The "with the cache" lines barely move. This is the flat decode line that looked so puzzling at the end of the previous chapter. The final column confirms that both ways produced the same text.
+Read the "without the cache" lines from top to bottom. Every time the context doubles, the time for one token roughly doubles too. At 8,192 tokens each new token takes most of a second, which would make a chat unusable. The "with the cache" lines barely move. This is the flat decode line that looked so puzzling at the end of @sec-intro. The final column confirms that both ways produced the same text.
 
 The same script on a much larger GPU tells a slightly different story, and the difference is instructive.
 
@@ -190,7 +190,7 @@ $$\text{cache bytes} = 2 * \dL * \dHkv * \dd * \dS * \text{bytes per value}$$
 The formula with the numbers of `{{< var model >}}` filled in. Values are stored in 16 bits, which is 2 bytes.
 :::
 
-One factor needs a comment. $\dHkv$ can be smaller than the number of heads [H]{.dH}. In many recent models several query heads share a single key and value head, an arrangement designed specifically to shrink this cache. `{{< var model >}}` has 16 query heads and {{< var mem.kv_heads >}} key and value heads, so its cache is half the size it would otherwise be.
+One factor needs a comment. $\dHkv$ can be smaller than the number of heads [H]{.dH}. In many recent models several query heads share a single key and value head, an arrangement designed specifically to shrink this cache, which @sec-smaller takes apart. `{{< var model >}}` has 16 query heads and {{< var mem.kv_heads >}} key and value heads, so its cache is half the size it would otherwise be.
 
 In code, the whole formula is a single line:
 
@@ -236,7 +236,7 @@ On the {{< var spark.name >}} the weights take {{< var spark.cap.weights_gb >}} 
 
 Two cautions belong with these numbers. They are a ceiling set by memory alone, and say nothing about whether the GPU could compute fast enough to keep that many users happy. And they assume every user fills the whole context, which real traffic does not do. The shape of the result is what matters: the weights hardly figure in it, and the cache decides it.
 
-So the chapter ends on a tension. The cache that makes each request fast is the very thing that limits how many requests fit. A serving system cannot do without it and cannot afford to be careless with it. Easing that limit comes down to three moves: storing fewer keys and values, storing them in fewer bits, or handing out their memory more carefully.
+So the chapter ends on a tension. The cache that makes each request fast is the very thing that limits how many requests fit. A serving system cannot do without it and cannot afford to be careless with it. Easing that limit comes down to three moves: storing fewer keys and values, storing them in fewer bits (both in @sec-smaller), or handing out their memory more carefully (@sec-paging).
 
 ## Check yourself
 
