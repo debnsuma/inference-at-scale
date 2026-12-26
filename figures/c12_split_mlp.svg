@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 452" role="img" aria-label="One MLP split across two GPUs"><style>:root {
+  --bg: #FAFAF7;
+  --surface: #F1F0EA;
+  --ink: #111111;
+  --mute: #5E5E5A;
+  --accent: #E08A00;
+  --accent-soft: #FFE7B8;
+  --cached: #FFD37A;
+  --waste: #E4E2D8;
+  --grid: #D8D6CC;
+  --white: #FFFFFF;
+  --dim-S: #D6336C;
+  --dim-D: #1971C2;
+  --dim-H: #7048E8;
+  --dim-d: #0C8599;
+  --dim-L: #8D5524;
+  --dim-V: #2F9E44;
+  --dim-B: #495057;
+  --dim-1: #9A9A94;
+  --dim-P: #C2410C;
+  --dim-G: #5C940D;
+  --syn-kw: #B4307A;
+  --syn-fn: #1971C2;
+  --syn-str: #2F7D32;
+  --syn-num: #B35C00;
+  --syn-com: #7A7A72;
+  --syn-self: #7048E8;
+  --font-display: "Bricolage Grotesque", "Inter", system-ui, sans-serif;
+  --font-body: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+
+.f-wire { fill: none; stroke: var(--ink); stroke-width: 1.4; }
+.f-head { fill: var(--ink); }
+.f-panel { fill: var(--surface); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 6 4; }
+.f-cell { fill: var(--white); stroke: var(--grid); stroke-width: 0.8; }
+.f-cell.cached { fill: var(--cached); }
+.f-cell.waste { fill: var(--waste); }
+.f-cell.hot { fill: var(--accent); }
+.f-cell.mask { fill: var(--surface); }
+.f-gridline { stroke: var(--grid); stroke-width: 0.6; }
+.f-edge { stroke-width: 2.6; stroke-linecap: square; }
+.f-shadow { fill: var(--white); stroke: var(--ink); stroke-width: 0.8; }
+.f-lbl { font-family: var(--font-display); font-size: 14px; fill: var(--ink); }
+.f-lbl.small { font-size: 13px; }
+.f-lbl.head { font-size: 17px; font-weight: 600; }
+.f-lbl.mute { fill: var(--mute); }
+.f-lbl.big { font-size: 22px; font-weight: 700; }
+.f-mono { font-family: var(--font-mono); font-size: 13px; fill: var(--ink); }
+.f-dim { font-family: var(--font-body); font-style: italic; font-weight: 700; font-size: 15px; }
+.f-op { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-box { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-box.soft { fill: var(--surface); }
+.f-tag { fill: var(--ink); }
+.f-taglbl { font-family: var(--font-mono); font-size: 12px; font-weight: 600; fill: var(--bg); }
+.f-box.dark { fill: var(--ink); }
+.f-lbl.inv { fill: var(--bg); }
+.f-chip { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-chip.hot { fill: var(--accent); }
+.f-chip.ghost { fill: none; stroke: var(--mute); stroke-dasharray: 4 3; }
+.f-badge { fill: var(--ink); }
+.f-badgelbl { font-family: var(--font-mono); font-size: 12px; font-weight: 600; fill: var(--bg); }
+.f-axis { stroke: var(--ink); stroke-width: 1.2; }
+.f-rule { stroke: var(--grid); stroke-width: 1; stroke-dasharray: 3 4; }
+.f-tick { font-family: var(--font-mono); font-size: 11.5px; fill: var(--mute); }
+.f-tick.strong { fill: var(--ink); font-weight: 600; }
+.f-series { fill: none; stroke-width: 2.6; }
+.f-series.a { stroke: var(--ink); } .f-series.b { stroke: var(--accent); }
+.f-dot.a { fill: var(--ink); } .f-dot.b { fill: var(--accent); }
+.f-bar { fill: var(--accent); stroke: var(--ink); stroke-width: 1.4; }
+.f-bar.ink { fill: var(--ink); }
+.f-edge.eS { stroke: var(--dim-S); } .f-dim.dS { fill: var(--dim-S); }
+.f-edge.eD { stroke: var(--dim-D); } .f-dim.dD { fill: var(--dim-D); }
+.f-edge.eH { stroke: var(--dim-H); } .f-dim.dH { fill: var(--dim-H); }
+.f-edge.ed { stroke: var(--dim-d); } .f-dim.dd { fill: var(--dim-d); }
+.f-edge.eL { stroke: var(--dim-L); } .f-dim.dL { fill: var(--dim-L); }
+.f-edge.eV { stroke: var(--dim-V); } .f-dim.dV { fill: var(--dim-V); }
+.f-edge.eB { stroke: var(--dim-B); } .f-dim.dB { fill: var(--dim-B); }
+.f-edge.e1 { stroke: var(--dim-1); } .f-dim.d1 { fill: var(--dim-1); }
+.f-edge.eP { stroke: var(--dim-P); } .f-dim.dP { fill: var(--dim-P); }
+.f-edge.eG { stroke: var(--dim-G); } .f-dim.dG { fill: var(--dim-G); }
+</style><rect width="760" height="452" fill="var(--bg)"/><defs><marker id="f-ah" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 Z" class="f-head"/></marker></defs><rect x="14" y="16" width="560" height="196" rx="0" class="f-panel"/><text x="26" y="36" class="f-lbl head" text-anchor="start">GPU 0</text><rect x="36" y="114" width="48" height="12" rx="0" class="f-cell"/><line x1="36" y1="114" x2="84" y2="114" class="f-edge eD"/><line x1="36" y1="126" x2="84" y2="126" class="f-edge eD"/><line x1="36" y1="114" x2="36" y2="126" class="f-edge e1"/><line x1="84" y1="114" x2="84" y2="126" class="f-edge e1"/><rect x="49.2" y="88" width="21.6" height="18" rx="0" class="f-tag"/><text x="60" y="101" class="f-taglbl" text-anchor="middle">x</text><text x="60" y="142" class="f-dim dD" text-anchor="middle">D</text><polyline class="f-wire" points="84,120 118,120" marker-end="url(#f-ah)"/><rect x="120" y="96" width="144" height="48" rx="0" class="f-chip ghost"/><rect x="120" y="96" width="72" height="48" rx="0" class="f-cell"/><line x1="120" y1="96" x2="192" y2="96" class="f-axis"/><line x1="120" y1="144" x2="192" y2="144" class="f-axis"/><line x1="120" y1="96" x2="120" y2="144" class="f-edge eD"/><line x1="192" y1="96" x2="192" y2="144" class="f-edge eD"/><rect x="169.8" y="70" width="44.4" height="18" rx="0" class="f-tag"/><text x="192" y="83" class="f-taglbl" text-anchor="middle">W_up</text><text x="156" y="162" text-anchor="middle" xml:space="preserve"><tspan class="f-lbl small">F / </tspan><tspan class="f-dim dG">G</tspan></text><polyline class="f-wire" points="264,120 298,120" marker-end="url(#f-ah)"/><rect x="300" y="114" width="72" height="12" rx="0" class="f-cell"/><line x1="300" y1="114" x2="372" y2="114" class="f-axis"/><line x1="300" y1="126" x2="372" y2="126" class="f-axis"/><line x1="300" y1="114" x2="300" y2="126" class="f-edge e1"/><line x1="372" y1="114" x2="372" y2="126" class="f-edge e1"/><rect x="306.2" y="88" width="59.6" height="18" rx="0" class="f-tag"/><text x="336" y="101" class="f-taglbl" text-anchor="middle">hidden</text><text x="336" y="144" text-anchor="middle" xml:space="preserve"><tspan class="f-lbl small">F / </tspan><tspan class="f-dim dG">G</tspan></text><polyline class="f-wire" points="372,120 408,120" marker-end="url(#f-ah)"/><rect x="410" y="48" width="48" height="144" rx="0" class="f-chip ghost"/><rect x="410" y="48" width="48" height="72" rx="0" class="f-cell"/><line x1="410" y1="48" x2="458" y2="48" class="f-edge eD"/><line x1="410" y1="120" x2="458" y2="120" class="f-edge eD"/><line x1="410" y1="48" x2="410" y2="120" class="f-axis"/><line x1="458" y1="48" x2="458" y2="120" class="f-axis"/><rect x="466" y="50" width="59.6" height="18" rx="0" class="f-tag"/><text x="495.8" y="63" class="f-taglbl" text-anchor="middle">W_down</text><polyline class="f-wire" points="458,120 498,120" marker-end="url(#f-ah)"/><rect x="500" y="114" width="48" height="12" rx="0" class="f-cell hot"/><line x1="500" y1="114" x2="548" y2="114" class="f-edge eD"/><line x1="500" y1="126" x2="548" y2="126" class="f-edge eD"/><line x1="500" y1="114" x2="500" y2="126" class="f-edge e1"/><line x1="548" y1="114" x2="548" y2="126" class="f-edge e1"/><rect x="494.2" y="88" width="59.6" height="18" rx="0" class="f-tag"/><text x="524" y="101" class="f-taglbl" text-anchor="middle">part 0</text><text x="524" y="142" class="f-dim dD" text-anchor="middle">D</text><rect x="14" y="228" width="560" height="196" rx="0" class="f-panel"/><text x="26" y="248" class="f-lbl head" text-anchor="start">GPU 1</text><rect x="36" y="326" width="48" height="12" rx="0" class="f-cell"/><line x1="36" y1="326" x2="84" y2="326" class="f-edge eD"/><line x1="36" y1="338" x2="84" y2="338" class="f-edge eD"/><line x1="36" y1="326" x2="36" y2="338" class="f-edge e1"/><line x1="84" y1="326" x2="84" y2="338" class="f-edge e1"/><rect x="49.2" y="300" width="21.6" height="18" rx="0" class="f-tag"/><text x="60" y="313" class="f-taglbl" text-anchor="middle">x</text><text x="60" y="354" class="f-dim dD" text-anchor="middle">D</text><polyline class="f-wire" points="84,332 118,332" marker-end="url(#f-ah)"/><rect x="120" y="308" width="144" height="48" rx="0" class="f-chip ghost"/><rect x="192" y="308" width="72" height="48" rx="0" class="f-cell"/><line x1="192" y1="308" x2="264" y2="308" class="f-axis"/><line x1="192" y1="356" x2="264" y2="356" class="f-axis"/><line x1="192" y1="308" x2="192" y2="356" class="f-edge eD"/><line x1="264" y1="308" x2="264" y2="356" class="f-edge eD"/><rect x="169.8" y="282" width="44.4" height="18" rx="0" class="f-tag"/><text x="192" y="295" class="f-taglbl" text-anchor="middle">W_up</text><text x="228" y="374" text-anchor="middle" xml:space="preserve"><tspan class="f-lbl small">F / </tspan><tspan class="f-dim dG">G</tspan></text><polyline class="f-wire" points="264,332 298,332" marker-end="url(#f-ah)"/><rect x="300" y="326" width="72" height="12" rx="0" class="f-cell"/><line x1="300" y1="326" x2="372" y2="326" class="f-axis"/><line x1="300" y1="338" x2="372" y2="338" class="f-axis"/><line x1="300" y1="326" x2="300" y2="338" class="f-edge e1"/><line x1="372" y1="326" x2="372" y2="338" class="f-edge e1"/><rect x="306.2" y="300" width="59.6" height="18" rx="0" class="f-tag"/><text x="336" y="313" class="f-taglbl" text-anchor="middle">hidden</text><text x="336" y="356" text-anchor="middle" xml:space="preserve"><tspan class="f-lbl small">F / </tspan><tspan class="f-dim dG">G</tspan></text><polyline class="f-wire" points="372,332 408,332" marker-end="url(#f-ah)"/><rect x="410" y="260" width="48" height="144" rx="0" class="f-chip ghost"/><rect x="410" y="332" width="48" height="72" rx="0" class="f-cell"/><line x1="410" y1="332" x2="458" y2="332" class="f-edge eD"/><line x1="410" y1="404" x2="458" y2="404" class="f-edge eD"/><line x1="410" y1="332" x2="410" y2="404" class="f-axis"/><line x1="458" y1="332" x2="458" y2="404" class="f-axis"/><rect x="466" y="262" width="59.6" height="18" rx="0" class="f-tag"/><text x="495.8" y="275" class="f-taglbl" text-anchor="middle">W_down</text><polyline class="f-wire" points="458,332 498,332" marker-end="url(#f-ah)"/><rect x="500" y="326" width="48" height="12" rx="0" class="f-cell hot"/><line x1="500" y1="326" x2="548" y2="326" class="f-edge eD"/><line x1="500" y1="338" x2="548" y2="338" class="f-edge eD"/><line x1="500" y1="326" x2="500" y2="338" class="f-edge e1"/><line x1="548" y1="326" x2="548" y2="338" class="f-edge e1"/><rect x="494.2" y="300" width="59.6" height="18" rx="0" class="f-tag"/><text x="524" y="313" class="f-taglbl" text-anchor="middle">part 1</text><text x="524" y="354" class="f-dim dD" text-anchor="middle">D</text><polyline class="f-wire" points="548,120 606,120 606,208" marker-end="url(#f-ah)"/><polyline class="f-wire" points="548,332 606,332 606,244" marker-end="url(#f-ah)"/><rect x="589" y="209" width="150" height="34" rx="0" class="f-op"/><text x="664" y="230.5" class="f-mono" text-anchor="middle">all-reduce: add</text><text x="624" y="266" class="f-lbl small" text-anchor="start">part 0 + part 1</text><text x="624" y="284" class="f-lbl small mute" text-anchor="start">now on both GPUs</text></svg>
