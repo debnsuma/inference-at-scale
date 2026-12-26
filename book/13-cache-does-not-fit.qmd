@@ -1,0 +1,304 @@
+# When the cache does not fit {#sec-preempt}
+
+::: lede
+A server that hands out cache memory on demand has made a promise it may not be able to keep. This chapter is about the moment the promise fails: a running sequence asks for memory and there is none. The server can make somebody wait, throw somebody's work away, or move it somewhere slower. Each choice has a price, and each price can be measured.
+:::
+
+## A promise the server cannot keep
+
+@sec-kv ended with a sum: the number of conversations a GPU can hold is the memory left after the weights, divided by the cache of one conversation. The chapter on paging then made that sum much kinder. Instead of setting aside room for the longest answer a request might produce, the server cuts its cache memory into small blocks and gives a sequence one block at a time, only when the previous one is full. Most answers stop long before their limit, so most of the room a cautious server would have set aside is never needed, and many more sequences fit.
+
+Look closely at what that server does when a request arrives. It checks that the *prompt* fits and lets the request in. Nobody knows how long the answer will be, not even the model, until the token that ends it comes out. So the server has admitted the request on a bet: that by the time this sequence wants more blocks, some other sequence will have finished and given its blocks back.
+
+Airlines make the same bet when they sell more tickets than the plane has seats, because some passengers never show up. Most days it works. Now and then everybody shows up, and somebody at the gate has to be told they are not flying.
+
+Here is the server's version of that day, with numbers small enough to hold in your head. The pool has {{< var c13.tiny.blocks >}} blocks of {{< var c13.tiny.block >}} token rows each, so {{< var c13.tiny.rows >}} rows in all. Three requests are waiting.
+
+| Request | Prompt | Answer it will turn out to have | Limit the client set | Rows it holds at the end |
+|---|---:|---:|---:|---:|
+| A | {{< var c13.tiny.a_prompt >}} | {{< var c13.tiny.a_answer >}} | {{< var c13.tiny.a_limit >}} | {{< var c13.tiny.a_final >}} |
+| B | {{< var c13.tiny.b_prompt >}} | {{< var c13.tiny.b_answer >}} | {{< var c13.tiny.b_limit >}} | {{< var c13.tiny.b_final >}} |
+| C | {{< var c13.tiny.c_prompt >}} | {{< var c13.tiny.c_answer >}} | {{< var c13.tiny.c_limit >}} | {{< var c13.tiny.c_final >}} |
+
+The three prompts need {{< var c13.tiny.prompt_rows >}} rows between them, which is {{< var c13.tiny.prompt_blocks >}} blocks once each is rounded up to whole blocks. They fit, with {{< var c13.tiny.spare_blocks >}} block to spare, so a server that admits on the prompt lets all three in. But the three sequences will grow, and by the end they would hold {{< var c13.tiny.want >}} rows between them in a pool of {{< var c13.tiny.rows >}}. Somewhere along the way a sequence will ask for a block and the pool will have none.
+
+It matters that this is memory and not arithmetic. When a GPU has too much arithmetic to do, everybody gets their tokens a little later. Memory does not degrade so gracefully. The key and value of the next token either have a row to go into or they do not, and the server must decide something, at that instant, for a sequence half-way through an answer a person is reading.
+
+## Three ways out
+
+There are only three things it can do, and @fig-c13-choices puts them side by side.
+
+::: {#fig-c13-choices}
+{{< include _generated/fig_c13_choices.html >}}
+
+The three choices. Reserving avoids the problem by never over-committing. The other two let the pool run dry and then take one sequence out of it, either by forgetting its rows or by parking them in host memory.
+:::
+
+**Reserve.** Never make the bet. Admit a request only if blocks for its prompt *and* for the longest answer its limit allows can be set aside at once. Every admitted sequence is then certain to finish, and the pool can never run dry. The price is the one the chapter on paging set out to remove: much of what was set aside is never written, and requests that would have fitted wait at the door.
+
+**Preempt and recompute.** Make the bet, and when it fails, pick one running sequence, give its blocks to the others, and put it back in the waiting line. To **preempt** a sequence means exactly this: to stop it before it is done, against its will, so that something else can continue. Its keys and values are gone. When there is room again the server runs its prompt, and every token it had generated so far, through the model in one pass to build them again. That pass is a prefill, the same operation that @sec-intro timed, and its cost is GPU time.
+
+**Preempt and swap.** The same, except that before the blocks are given away their contents are copied out of GPU memory into the ordinary memory of the machine, usually called **host memory**. When there is room again they are copied back. Nothing is computed twice. The cost is the bytes of the cache travelling across the link between the two memories, once in each direction. The name **swapping** comes from operating systems, which do the same with the memory of a program that is not running.
+
+A server can also end an answer early and say so. That changes what the user receives, which the three choices above do not, so it is left out of the comparison.
+
+The first script serves the three requests under each policy and prints one line per decode pass. One pass gives every running sequence one more token.
+
+{{< include _generated/out_c13_tiny.html >}}
+
+Read the `reserve` block first. A's prompt and limit come to {{< var c13.tiny.a_worst_rows >}} rows, which is {{< var c13.tiny.a_worst_blocks >}} blocks. That leaves {{< var c13.tiny.left_blocks >}} free blocks, and B, whose prompt and limit need {{< var c13.tiny.b_worst_blocks >}}, cannot be let in. C waits behind B. The requests run one after the other and the queue takes {{< var c13.tiny.reserve_passes >}} passes, with free blocks standing unused throughout A's answer.
+
+Under `recompute` and `swap` all three start at once. After pass {{< var c13.tiny.dry_pass >}} the pool is dry. In pass {{< var c13.tiny.out_pass >}} A's last block is full, A asks for another, and C, the sequence that arrived last, is put out. Its blocks are freed: A takes one, and B takes the other a pass later. When B finishes, C comes back. The whole queue takes {{< var c13.tiny.swap_passes >}} passes instead of {{< var c13.tiny.reserve_passes >}}.
+
+The last lines of the two blocks show the only difference. Recompute computed {{< var c13.tiny.recomputed >}} token rows a second time, the rows C held when it left. Swap computed nothing twice and moved {{< var c13.tiny.bytes >}} bytes: C's blocks, out and back. The animation shows the swap run one pass at a time.
+
+::: {#fig-c13-pool}
+{{< include _generated/anim_c13_pool.html >}}
+
+The three-request example under the swap policy. Watch C leave in pass {{< var c13.tiny.out_pass >}}, and watch which blocks it comes back to.
+:::
+
+One detail deserves a second look. C does not return to the blocks it left. Those were given to A and B, and C takes whichever blocks happen to be free. Nothing in the model notices, because the model reads and writes through the sequence's block table, and the table now lists different numbers. The indirection that paging introduced to avoid waste is what makes swapping possible.
+
+## Who gives way, and how
+
+The decision is made at one place in the serving loop, just before a decode pass. @fig-c13-preempt shows it with its code.
+
+::: {#fig-c13-preempt .column-page-right}
+{{< include _generated/panel_c13_preempt.html >}}
+
+The part of the serving loop that runs when blocks are short. The loop repeats until the sequences that still need a block can all have one.
+:::
+
+1. **Who needs a block?** A sequence whose stored rows exactly fill the blocks it holds. In most passes that is only a few sequences, since a block lasts for several tokens.
+2. **Is the pool short?** If there are as many free blocks as sequences asking, the loop body is skipped.
+3. **Pick who gives way.** This server takes the sequence that started most recently.
+4. **Swap out, or forget.** Under swap the rows are copied to host memory first. Under recompute the blocks are simply returned to the pool.
+5. **Front of the line.** The sequence that was put out goes ahead of requests that have never run. Somebody is looking at half an answer.
+6. **Hand out the blocks.** Whoever still needs a block now gets one.
+
+The sequence that gives way is usually called the **victim**. Taking the newest has three things in its favour. It has done the least work, so the least is lost or moved. The oldest sequences are the closest to finishing, and a finished sequence frees *all* its blocks, which is the fastest way out of a shortage. And it guarantees progress: the oldest running sequence is never put out, so it always finishes, and the queue always shrinks. A server with paying tiers would evict by priority first and by age second. This chapter measures only the newest-first rule.
+
+Swapping itself is two short functions on the pool.
+
+{{< include _generated/code_c13_swap.html >}}
+
+`swap_out` reads the listed blocks out of the two big tensors, in every layer at once, and `.cpu()` copies the result into host memory. Then the blocks go back on the free list. `swap_in` takes as many blocks as it needs from the free list, in general not the ones that were given up, and writes the saved rows into them. The list of block numbers it returns becomes the sequence's new block table.
+
+A careful reader should distrust one line. `self.K[:, blocks]` gathers the blocks into a new tensor *on the GPU* before copying it to the host, so for a moment the rows exist twice in GPU memory, at exactly the time GPU memory is short. The gathered copy is small here and does no harm. A production engine copies block by block straight into the host buffer for this reason.
+
+Admission is the mirror image. A sequence at the head of the line is one of three kinds, and the loop tells them apart by what they carry.
+
+{{< include _generated/code_c13_admit.html >}}
+
+A sequence with `saved` rows was swapped out, and is copied back. A sequence with tokens but no saved rows was dropped, and `prefill` runs its prompt and its answer so far through the model again. A sequence with neither is new. The line that counts `came_back_different` is a free check: recomputing a sequence also predicts its next token, which the server already knows, and the two must agree.
+
+## Does the answer survive?
+
+A user whose sequence was preempted must not be able to tell from the text. That is a claim about exactness, and the same kind of claim that @sec-kv tested for the cache itself. The next script generates {{< var c13.same.steps >}} tokens from one prompt three times: left alone, swapped out and back after {{< var c13.same.leave_at >}} tokens, and dropped and recomputed at the same point. To make the test honest, the whole pool is wiped to zero while the sequence is away, and two of its old blocks are handed to somebody else.
+
+{{< include _generated/out_c13_same.html >}}
+
+Both interrupted runs came back into a different set of blocks, and both produced the same tokens as the run that was never touched. Look at the last line of each, though, because they are not the same kind of "same".
+
+After a swap, the largest difference in any score is exactly zero. A copy moves bits. The rows that come back are the rows that left, and every later step computes on identical numbers.
+
+After a recompute the scores differ around the sixteenth digit, {{< var c13.same.gap >}} at most. The rows were built again by a different route. The first time, each token's key and value were produced by its own decode step. The second time, all of them came out of a single prefill pass. The arithmetic is the same on paper and is carried out in a different order, so the results differ by rounding, just as the cached and uncached loops did in @sec-kv.
+
+In this small model the arithmetic is 64-bit, and a difference in the sixteenth digit cannot change which token scores highest. A real engine computes in 16 bits, where rounding is far coarser. There, a recomputed sequence can in rare cases pick a different token at a near tie and continue differently. Both continuations are valid outputs of the model, but a swap can never cause this and a recompute can.
+
+## What coming back costs
+
+The costs of the two policies on a real model follow from things earlier chapters measured.
+
+To recompute a sequence of [S]{.dS} tokens is to prefill [S]{.dS} tokens, which @sec-intro timed: thousands of tokens per second, and still longer for a longer context.
+
+To swap a sequence is to move its cache, and @sec-kv gave its size: for `{{< var model >}}`, {{< var mem.per_token_kb >}} KB for every token. The bytes cross once on the way out and once on the way back:
+
+$$\text{swap time} \approx \frac{2 * \text{cache bytes}}{\text{link speed}} \qquad \text{recompute time} \approx \frac{\dS}{\text{prefill speed}}$$
+
+Both grow in step with [S]{.dS}, so the comparison comes down to two speeds of the machine: how many bytes per second the link between host memory and GPU memory carries, and how many tokens per second the GPU prefills.
+
+One practical matter decides the link speed. Ordinary host memory is **pageable**: the operating system may move it or push it to disk whenever it likes. A GPU cannot copy directly to or from memory that might move under it, so such a copy goes through an extra staging buffer, and newly allocated memory must also be found and zeroed by the operating system the first time it is touched. **Pinned** memory is host memory the operating system has promised to leave where it is, and the GPU copies to and from it directly. Pinning is slow, so an engine that intends to swap sets aside a pinned area once, at start-up, and reuses it.
+
+The next script measures all of this on `{{< var model >}}` for three context lengths: the prefill, the copy out and back through ordinary memory allocated on the spot, and the same through pinned memory prepared in advance. It also checks that the cache which came back is identical, bit for bit.
+
+{{< include _generated/out_c13_cost.html >}}
+
+::: {#fig-c13-comeback}
+{{< include _generated/fig_c13_comeback.html >}}
+
+Time to put a sequence out and bring it back, on the {{< var a100.name >}}. The marigold bars are a swap through pinned memory. Each swap bar is the copy out plus the copy back.
+:::
+
+Start with the black bars. Recomputing a context of 8,192 tokens took {{< var c13.a100.cost.s8192.recompute >}} ms, which is simply the prefill time of that context. The marigold bars are the swap done properly. The same context has a cache of {{< var c13.a100.cost.s8192.mb >}} MB, and it left for pinned memory in {{< var c13.a100.cost.s8192.out_pinned >}} ms and came back in {{< var c13.a100.cost.s8192.in_pinned >}} ms. The copy back ran at {{< var c13.a100.cost.s8192.rate >}} GB/s, and that figure is the speed of the link between host memory and this GPU. Out and back together, the swap was {{< var c13.a100.cost.s8192.ratio >}} times quicker than the recompute.
+
+The grey bars are the same bytes sent through ordinary memory allocated at the moment it was needed, which is what the innocent-looking `.cpu()` does. At 8,192 tokens that round trip took {{< var c13.a100.cost.s8192.plain >}} ms, {{< var c13.a100.cost.s8192.plain_ratio >}} times the pinned one. On this machine that is still quicker than recomputing, but much of the margin is gone. The two functions listed earlier swap this way, for the sake of being short, and the serving runs later in the chapter pay for it.
+
+| Context | Cache | {{< var a100.name >}}, recompute | {{< var a100.name >}}, swap | {{< var spark.name >}}, recompute | {{< var spark.name >}}, swap |
+|---:|---:|---:|---:|---:|---:|
+| 512 | {{< var c13.a100.cost.s512.mb >}} MB | {{< var c13.a100.cost.s512.recompute >}} ms | {{< var c13.a100.cost.s512.pinned >}} ms | {{< var c13.spark.cost.s512.recompute >}} ms | {{< var c13.spark.cost.s512.pinned >}} ms |
+| 2,048 | {{< var c13.a100.cost.s2048.mb >}} MB | {{< var c13.a100.cost.s2048.recompute >}} ms | {{< var c13.a100.cost.s2048.pinned >}} ms | {{< var c13.spark.cost.s2048.recompute >}} ms | {{< var c13.spark.cost.s2048.pinned >}} ms |
+| 8,192 | {{< var c13.a100.cost.s8192.mb >}} MB | {{< var c13.a100.cost.s8192.recompute >}} ms | {{< var c13.a100.cost.s8192.pinned >}} ms | {{< var c13.spark.cost.s8192.recompute >}} ms | {{< var c13.spark.cost.s8192.pinned >}} ms |
+
+Two cautions go with this table, in which a swap is the copy out plus the copy back through pinned memory. These are times for one sequence on an idle machine: a recompute occupies the GPU's arithmetic, which every running sequence is waiting for, while a swap occupies the link and a slice of host memory. Which of those is scarce depends on the server. And a recompute does not always redo everything. If the start of the prompt is shared with other requests and its blocks are still in the pool, as the chapter on paging arranged, only the unshared rest is computed again.
+
+Now look at the right-hand half of the table, because the {{< var spark.name >}} appears to swap even faster than the server.
+
+::: {#fig-c13-machines}
+{{< include _generated/fig_c13_machines.html >}}
+
+Swapping assumes two memories. On the left, the arrangement of the {{< var a100.name >}}. On the right, a machine like the {{< var spark.name >}}, whose CPU and GPU share one memory.
+:::
+
+The copy back on the {{< var spark.name >}} ran at {{< var c13.spark.cost.s8192.rate >}} GB/s. That is not a faster link. It is no link at all. On that machine what the script calls host memory and what it calls GPU memory are the same chips, and the copy is the memory copying to itself.
+
+The speed is real and the benefit is not. The point of swapping is to move bytes out of a scarce memory into a plentiful one. Here every byte that leaves the pool lands beside it and takes up as much room as before. The pool has a free block again, and the machine has no more free memory than it had. On such a machine the pool is a line drawn by the server, not a physical limit, and there are two honest responses to it running dry: draw the line further out, if there is memory to give, or forget rows and recompute them.
+
+## A server with more work than memory
+
+The fourth script hands a server {{< var c13.a100.over.requests >}} requests at once. The model is a small transformer with random weights, wide and deep enough that a pass through it takes real time, and its cache lives in a pool of {{< var c13.a100.over.rows >}} token rows. By the time they finish, the requests will have needed {{< var c13.a100.over.needed >}} rows between them, {{< var c13.a100.over.over >}} times the pool. The same queue is served under each policy, and the script insists that every answer is identical under all three.
+
+{{< include _generated/out_c13_overload.html >}}
+
+::: {#fig-c13-time-split}
+{{< include _generated/fig_c13_time_split.html >}}
+
+Where the time of each run went on the {{< var a100.name >}}. The bars are drawn to the same scale, so a shorter bar is a queue cleared sooner.
+:::
+
+The number to judge an overloaded server by is its **goodput**: the tokens it delivers to users per second. Rows it computes twice cost time and are not goodput. All three policies deliver the same {{< var c13.a100.over.tokens >}} tokens, so goodput here is that count divided by the time the queue took.
+
+Reserving took {{< var c13.a100.over.reserve.seconds >}} seconds. It never preempted anybody, and it could only ever run {{< var c13.a100.over.reserve.batch >}} sequences in a pass on average, because each of them sat on blocks for an answer of the longest length its limit allowed. The two over-committing policies ran {{< var c13.a100.over.swap.batch >}} sequences in a pass out of the same pool and cleared the queue in {{< var c13.a100.over.recompute.seconds >}} and {{< var c13.a100.over.swap.seconds >}} seconds. A request also reached its first token sooner: {{< var c13.a100.over.swap.first >}} seconds for the median request under swap against {{< var c13.a100.over.reserve.first >}} under reserve, because the line moves faster.
+
+The price of the bet is in the second and third lines of each block. The pool ran dry {{< var c13.a100.over.swap.preempted >}} times. Recompute rebuilt {{< var c13.a100.over.recompute.recomputed >}} token rows, which cost {{< var c13.a100.over.recompute.lost_ms >}} ms, or {{< var c13.a100.over.recompute.lost_pct >}}% of the run. Swap moved {{< var c13.a100.over.swap.mb >}} MB and spent {{< var c13.a100.over.swap.lost_ms >}} ms on it, {{< var c13.a100.over.swap.lost_pct >}}% of the run. Against the time saved by running fuller passes, either price is small. What matters most is that the server over-commits at all, not which way it recovers.
+
+The last line of each block is what the users felt in mid-answer, and here the over-committing policies are worse. Under reserve, the longest pause inside an answer was {{< var c13.a100.over.reserve.pause_median >}} ms for the median request and {{< var c13.a100.over.reserve.pause_worst >}} ms at worst. Under swap the median was {{< var c13.a100.over.swap.pause_median >}} ms and the worst {{< var c13.a100.over.swap.pause_worst >}} ms. The passes themselves are hardly slower. The pauses come from what happens between passes: every newcomer's prefill, and every return of a preempted sequence, runs while all the running sequences wait, and a fuller server has more of both. A preempted sequence fares worst, since its answer stops until enough blocks come free. Over-commitment trades steadiness for throughput. That is usually the right trade, and it should be made knowingly.
+
+The same script on the {{< var spark.name >}} corrects any impression that over-committing is free speed.
+
+| Policy | {{< var a100.name >}} | tokens/s | {{< var spark.name >}} | tokens/s |
+|---|---:|---:|---:|---:|
+| reserve | {{< var c13.a100.over.reserve.seconds >}} s | {{< var c13.a100.over.reserve.tps >}} | {{< var c13.spark.over.reserve.seconds >}} s | {{< var c13.spark.over.reserve.tps >}} |
+| recompute | {{< var c13.a100.over.recompute.seconds >}} s | {{< var c13.a100.over.recompute.tps >}} | {{< var c13.spark.over.recompute.seconds >}} s | {{< var c13.spark.over.recompute.tps >}} |
+| swap | {{< var c13.a100.over.swap.seconds >}} s | {{< var c13.a100.over.swap.tps >}} | {{< var c13.spark.over.swap.seconds >}} s | {{< var c13.spark.over.swap.tps >}} |
+
+On the server, over-committing cleared the queue {{< var c13.a100.over.swap_gain >}} times faster. On the {{< var spark.name >}} it went from {{< var c13.spark.over.reserve.seconds >}} seconds to {{< var c13.spark.over.recompute.seconds >}}. Both machines put the same number of sequences in a pass. The difference is what a fuller pass costs. On the server a decode pass took {{< var c13.a100.over.reserve.pass_ms >}} ms under reserve and {{< var c13.a100.over.swap.pass_ms >}} ms with about twice as many sequences in it: the large GPU had arithmetic to spare. On the {{< var spark.name >}} the same two passes took {{< var c13.spark.over.reserve.pass_ms >}} ms and {{< var c13.spark.over.recompute.pass_ms >}} ms. That GPU was already busy, so fitting more sequences into memory bought little. Memory is only worth fighting for while the arithmetic can keep up with what it holds.
+
+Swap is also the slower way back there, with {{< var c13.spark.over.swap.lost_ms >}} ms spent on copies against {{< var c13.spark.over.recompute.lost_ms >}} ms on recomputing, and those copies freed no memory at all.
+
+## Admission control, and how a shortage feeds itself
+
+The overload run kept {{< var c13.a100.over.headroom >}} of the pool free at admission. That is the most important setting of a server that over-commits, and the next script shows why by trying several values.
+
+**Headroom** is the share of the pool that must remain free after a newcomer has been let in. It is room for the sequences already running to grow into. With no headroom, a request is admitted the moment its prompt fits into whatever is free.
+
+{{< include _generated/out_c13_headroom.html >}}
+
+::: {#fig-c13-headroom}
+{{< include _generated/fig_c13_headroom.html >}}
+
+Time spent bringing preempted sequences back, as admission keeps more of the pool free. Measured on the {{< var a100.name >}}.
+:::
+
+With no headroom the pool ran dry {{< var c13.a100.head.h0.swap.preempted >}} times, against {{< var c13.a100.head.h5.swap.preempted >}} times with 5% kept back and {{< var c13.a100.head.h40.swap.preempted >}} with 40%. The workload is identical in every row. What changes is how often the server lets somebody in only to put them out again a few passes later. With no headroom the recomputing server rebuilt {{< var c13.a100.head.h0.recompute.recomputed >}} token rows, against {{< var c13.a100.head.h5.recompute.recomputed >}} with 5%, and delivered {{< var c13.a100.head.h0.recompute.tps >}} tokens per second where 5% gave {{< var c13.a100.head.h5.recompute.tps >}}.
+
+Follow one sequence through the worst case to see why. It is preempted, and goes to the front of the line. A pass later some other sequence finishes and frees just enough blocks for it. With no headroom that is all the server asks, so it is brought back, at the cost of a prefill or a copy. But the sequences that were already running are still growing, and within a few passes one of them needs a block. The newest sequence is the one that just came back. Out it goes again, having produced a handful of tokens for the price of a full return.
+
+At the other end, headroom that is too generous turns the server back into the cautious one. The number of sequences in a pass falls from {{< var c13.a100.head.h0.swap.batch >}} with no headroom to {{< var c13.a100.head.h40.swap.batch >}} at 40%, and blocks stand empty. @fig-c13-throughput shows the two effects pulling against each other: on this machine the swapping server delivered the most tokens per second with {{< var c13.a100.head.best >}} kept back. On the {{< var spark.name >}}, where fuller passes buy little, the best setting was {{< var c13.spark.head.best >}}.
+
+::: {#fig-c13-throughput}
+{{< include _generated/fig_c13_throughput.html >}}
+
+Tokens per second for the whole queue at each setting.
+:::
+
+This pattern is called **thrashing**, a name also taken from operating systems: a system so short of memory that it spends its time moving things in and out instead of doing work. It is a cascade, because the shortage causes the very thing that prolongs it. Each preemption adds a recompute or a copy, the extra work keeps every sequence in the pool for longer, and so the next shortage arrives sooner.
+
+A harsher version of the same cascade is explained here and not measured. An engine with no preemption does not put a sequence out when memory is short. It asks the GPU for memory, is refused, and crashes with an out-of-memory error. Every request in flight is lost. The clients send their requests again, all at once, to a server that has just restarted. It admits them all, fills up faster than before, and falls over again. A second server behind the same load balancer inherits the traffic and follows it. One failed allocation has become an outage.
+
+The cure for both is **admission control**: decide at the door, not in the middle of an answer. It has three parts, and the scripts in this chapter contain the first two.
+
+- A fixed pool. All cache memory is taken from the GPU once, at start-up, and never grows. Running out is then not an error from the GPU but a condition the server sees in its own free list and handles, as the loop above does.
+- Headroom at admission, so that the bet is only made when the odds are good.
+- A limit on the waiting line. A request that would wait longer than its user will tolerate is refused at once with an honest "busy", so that the client can try elsewhere. That is the first of the three choices this chapter began with, applied where it costs the user least.
+
+## One sequence that is too long
+
+Everything so far moved *whole* sequences out of the way so that others could run. That does not help when a single sequence has a cache larger than the memory available for it. It may be the only thing running, and it still does not fit.
+
+The tempting idea is to keep part of its cache in host memory for good. This is called **offloading**. To see what it costs, remember what a decode step does: in every layer the new token's query is compared with the key of *every* earlier token, and all their values are blended. A layer cannot run attention on rows that are not on the GPU, so whatever part of the cache lives in host memory must be fetched across the link for every token generated.
+
+That is the essential difference from swapping. A swap pays for its bytes twice in the life of a preemption. Offloading pays for them on every token.
+
+The cache can be divided in two directions. One is by layer.
+
+::: {#fig-c13-layers}
+{{< include _generated/fig_c13_layers.html >}}
+
+Offloading by layer. Each slice is the cache of one layer. The slices in host memory must be fetched for every generated token.
+:::
+
+The last script measures exactly this on `{{< var model >}}` with a context of {{< var c13.a100.off.tokens >}} tokens. The cache of the last few layers is held in pinned host memory, and before each decode step it is copied to the GPU.
+
+{{< include _generated/code_c13_offload_loop.html >}}
+
+{{< include _generated/out_c13_offload.html >}}
+
+::: {#fig-c13-offload}
+{{< include _generated/fig_c13_offload.html >}}
+
+Time for one generated token as more layers keep their cache in host memory, on both machines.
+:::
+
+With the whole cache on the GPU, a token took {{< var c13.a100.off.l0.ms >}} ms on the {{< var a100.name >}}. With a quarter of the layers offloaded, {{< var c13.a100.off.l7.mb >}} MB crossed the link for each token and the time rose to {{< var c13.a100.off.l7.ms >}} ms. With every layer offloaded, {{< var c13.a100.off.l28.mb >}} MB crossed for each token and a token took {{< var c13.a100.off.l28.ms >}} ms, {{< var c13.a100.off.l28.slower >}} times the original. The model is doing exactly the same arithmetic in every row, and it picks the same next token. All of the extra time is bytes in transit.
+
+It helps to say this as a budget. A link that carries {{< var c13.a100.cost.best_rate >}} GB/s moves about that many megabytes in a millisecond, and a decode step on this machine takes {{< var c13.a100.off.l0.ms >}} ms. So about {{< var c13.a100.off.equal_mb >}} MB of cache held on the host adds as much time to each token as the whole model takes. Over a long answer the traffic dwarfs a swap: swapping this context moved its {{< var c13.a100.cost.s8192.mb >}} MB twice, and full offloading moves them once per token.
+
+The {{< var spark.name >}} shows the same staircase for a different reason. There the copy is memory to memory, with nothing saved by it, and a token goes from {{< var c13.spark.off.l0.ms >}} ms to {{< var c13.spark.off.l28.ms >}} ms.
+
+An engine can hide part of the wait by fetching the rows of the next layer while the current one computes. That overlap is not measured here.
+
+The other direction is by token: keep the rows of recent tokens on the GPU and the rows of old ones in host memory. For exact attention this is no better, since every step still needs every row. It only pays if most steps can do *without* the old rows, and attention that skips rows is no longer the same computation. That is the subject of the chapter on dropping tokens from the cache, and it changes the model's output, which nothing in this chapter does. Offloading by token is described here and not measured.
+
+## Choosing among them
+
+No one of these is right everywhere, and an engine uses several at once.
+
+| Situation | What to do | What it costs |
+|---|---|---|
+| Load is light and answers must be exactly reproducible | Reserve for the worst case | Idle memory, fewer sequences at once |
+| Many sequences, the pool seldom runs dry | Over-commit with headroom, preempt and recompute: nothing extra to build | A prefill for each sequence brought back |
+| The pool runs dry often, or contexts are long, and host memory is separate | Over-commit with headroom, preempt and swap into pinned memory | Host memory, and the cache bytes over the link twice |
+| CPU and GPU share one memory | Recompute. A swap frees nothing | A prefill for each sequence brought back |
+| The waiting line keeps growing | Refuse new requests at the door | An honest error now instead of a failure later |
+| One sequence is larger than the cache memory | Offload as a last resort, or shorten the context | Part of the cache over the link on every token |
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="Why does the server put out the newest sequence and not the oldest?"}
+The newest has stored the fewest rows, so the least work is lost or moved. The oldest is the nearest to finishing and to freeing all its blocks. And if the oldest running sequence is never put out, it is certain to finish, so the queue is certain to shrink.
+:::
+
+::: {.callout-note collapse="true" title="A swapped sequence comes back into different blocks. Why does attention still read the right rows?"}
+Attention never uses a block number directly. It reads through the sequence's block table, which says where each stretch of tokens lives. `swap_in` writes the saved rows into free blocks and returns their numbers, and that list becomes the new table.
+:::
+
+::: {.callout-note collapse="true" title="A context twice as long takes roughly twice as long to recompute. What happens to the time to swap it?"}
+It also roughly doubles. The cache has one row per token, so twice the tokens is twice the bytes to move. Both costs grow in step with the context, which is why the choice depends on the machine's two speeds, tokens prefilled per second and bytes copied per second, far more than on the length of the sequence.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: offloading half of the layers' cache to host memory costs about the same as swapping the sequence out once."}
+A swap moves the bytes twice in the life of a preemption, once out and once back. Offloading moves the offloaded bytes on every generated token, because each decode step needs every row of every layer on the GPU. For an answer of a few hundred tokens that is a few hundred times the traffic.
+:::
+
+## What to remember
+
+- Admitting a request on its prompt alone is a bet that memory will be free when the answer grows. When the bet fails, a running sequence must be made to wait, be recomputed, or be swapped.
+- Reserving for the longest possible answer never fails and leaves much of what it sets aside unused. Preempting uses the memory fully and pays only when the pool actually runs dry.
+- Recompute costs a prefill of everything the sequence had. Swap costs its cache bytes over the link, out and back, and needs pinned host memory to be fast. A swap restores the cache exactly. A recompute restores it to within rounding.
+- On a machine where CPU and GPU share one memory, a swap copies bytes and frees nothing.
+- Admission needs headroom. Without it, sequences are let in only to be put out again, and the server thrashes.
+- Offloading part of one sequence's cache pays the link on every token, not twice. It is a last resort.

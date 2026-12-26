@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 204" role="img" aria-label="Swapping on a machine with two memories and on one with a single memory"><style>:root {
+  --bg: #FAFAF7;
+  --surface: #F1F0EA;
+  --ink: #111111;
+  --mute: #5E5E5A;
+  --accent: #E08A00;
+  --accent-soft: #FFE7B8;
+  --cached: #FFD37A;
+  --waste: #E4E2D8;
+  --grid: #D8D6CC;
+  --white: #FFFFFF;
+  --dim-S: #D6336C;
+  --dim-D: #1971C2;
+  --dim-H: #7048E8;
+  --dim-d: #0C8599;
+  --dim-L: #8D5524;
+  --dim-V: #2F9E44;
+  --dim-B: #495057;
+  --dim-1: #9A9A94;
+  --dim-P: #C2410C;
+  --dim-G: #5C940D;
+  --syn-kw: #B4307A;
+  --syn-fn: #1971C2;
+  --syn-str: #2F7D32;
+  --syn-num: #B35C00;
+  --syn-com: #7A7A72;
+  --syn-self: #7048E8;
+  --font-display: "Bricolage Grotesque", "Inter", system-ui, sans-serif;
+  --font-body: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+
+.f-wire { fill: none; stroke: var(--ink); stroke-width: 1.4; }
+.f-head { fill: var(--ink); }
+.f-panel { fill: var(--surface); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 6 4; }
+.f-cell { fill: var(--white); stroke: var(--grid); stroke-width: 0.8; }
+.f-cell.cached { fill: var(--cached); }
+.f-cell.waste { fill: var(--waste); }
+.f-cell.hot { fill: var(--accent); }
+.f-cell.mask { fill: var(--surface); }
+.f-gridline { stroke: var(--grid); stroke-width: 0.6; }
+.f-edge { stroke-width: 2.6; stroke-linecap: square; }
+.f-shadow { fill: var(--white); stroke: var(--ink); stroke-width: 0.8; }
+.f-lbl { font-family: var(--font-display); font-size: 14px; fill: var(--ink); }
+.f-lbl.small { font-size: 13px; }
+.f-lbl.head { font-size: 17px; font-weight: 600; }
+.f-lbl.mute { fill: var(--mute); }
+.f-lbl.big { font-size: 22px; font-weight: 700; }
+.f-mono { font-family: var(--font-mono); font-size: 13px; fill: var(--ink); }
+.f-dim { font-family: var(--font-body); font-style: italic; font-weight: 700; font-size: 15px; }
+.f-op { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-box { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-box.soft { fill: var(--surface); }
+.f-tag { fill: var(--ink); }
+.f-taglbl { font-family: var(--font-mono); font-size: 12px; font-weight: 600; fill: var(--bg); }
+.f-box.dark { fill: var(--ink); }
+.f-lbl.inv { fill: var(--bg); }
+.f-chip { fill: var(--white); stroke: var(--ink); stroke-width: 1.4; }
+.f-chip.hot { fill: var(--accent); }
+.f-chip.ghost { fill: none; stroke: var(--mute); stroke-dasharray: 4 3; }
+.f-badge { fill: var(--ink); }
+.f-badgelbl { font-family: var(--font-mono); font-size: 12px; font-weight: 600; fill: var(--bg); }
+.f-axis { stroke: var(--ink); stroke-width: 1.2; }
+.f-rule { stroke: var(--grid); stroke-width: 1; stroke-dasharray: 3 4; }
+.f-tick { font-family: var(--font-mono); font-size: 11.5px; fill: var(--mute); }
+.f-tick.strong { fill: var(--ink); font-weight: 600; }
+.f-series { fill: none; stroke-width: 2.6; }
+.f-series.a { stroke: var(--ink); } .f-series.b { stroke: var(--accent); }
+.f-dot.a { fill: var(--ink); } .f-dot.b { fill: var(--accent); }
+.f-bar { fill: var(--accent); stroke: var(--ink); stroke-width: 1.4; }
+.f-bar.ink { fill: var(--ink); }
+.f-edge.eS { stroke: var(--dim-S); } .f-dim.dS { fill: var(--dim-S); }
+.f-edge.eD { stroke: var(--dim-D); } .f-dim.dD { fill: var(--dim-D); }
+.f-edge.eH { stroke: var(--dim-H); } .f-dim.dH { fill: var(--dim-H); }
+.f-edge.ed { stroke: var(--dim-d); } .f-dim.dd { fill: var(--dim-d); }
+.f-edge.eL { stroke: var(--dim-L); } .f-dim.dL { fill: var(--dim-L); }
+.f-edge.eV { stroke: var(--dim-V); } .f-dim.dV { fill: var(--dim-V); }
+.f-edge.eB { stroke: var(--dim-B); } .f-dim.dB { fill: var(--dim-B); }
+.f-edge.e1 { stroke: var(--dim-1); } .f-dim.d1 { fill: var(--dim-1); }
+.f-edge.eP { stroke: var(--dim-P); } .f-dim.dP { fill: var(--dim-P); }
+.f-edge.eG { stroke: var(--dim-G); } .f-dim.dG { fill: var(--dim-G); }
+</style><rect width="720" height="204" fill="var(--bg)"/><defs><marker id="f-ah" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 Z" class="f-head"/></marker></defs><text x="20" y="22" class="f-lbl head" text-anchor="start">Two memories, joined by a link</text><rect x="20" y="44" width="120" height="96" rx="0" class="f-box"/><text x="80" y="89" class="f-lbl" text-anchor="middle">GPU memory</text><text x="80" y="108" class="f-lbl small mute" text-anchor="middle">the block pool</text><rect x="230" y="44" width="120" height="96" rx="0" class="f-box"/><text x="290" y="89" class="f-lbl" text-anchor="middle">host memory</text><text x="290" y="108" class="f-lbl small mute" text-anchor="middle">much larger</text><polyline class="f-wire" points="141,80 229,80" marker-end="url(#f-ah)"/><polyline class="f-wire" points="229,106 141,106" marker-end="url(#f-ah)"/><text x="185" y="70" class="f-lbl small" text-anchor="middle">out</text><text x="185" y="124" class="f-lbl small" text-anchor="middle">back</text><rect x="100" y="54" width="30" height="14" rx="0" class="f-cell hot"/><rect x="240" y="54" width="30" height="14" rx="0" class="f-cell hot"/><text x="20" y="166" class="f-lbl small" text-anchor="start">The link carried 23 GB/s here.</text><text x="20" y="186" class="f-lbl small" text-anchor="start">A copy out frees GPU memory for someone else.</text><text x="400" y="22" class="f-lbl head" text-anchor="start">One memory, shared</text><rect x="400" y="44" width="300" height="96" rx="0" class="f-box"/><rect x="410" y="80" width="130" height="50" rx="0" class="f-box soft"/><rect x="560" y="80" width="130" height="50" rx="0" class="f-box soft"/><text x="550" y="66" class="f-lbl small mute" text-anchor="middle">the same memory chips</text><text x="475" y="122" class="f-lbl small" text-anchor="middle">the block pool</text><text x="625" y="122" class="f-lbl small" text-anchor="middle">the swap copy</text><rect x="500" y="86" width="30" height="14" rx="0" class="f-cell hot"/><rect x="570" y="86" width="30" height="14" rx="0" class="f-cell hot"/><polyline class="f-wire" points="531,93 569,93" marker-end="url(#f-ah)"/><text x="400" y="166" class="f-lbl small" text-anchor="start">The copy takes time and frees nothing:</text><text x="400" y="186" class="f-lbl small" text-anchor="start">the room it empties, it fills next door.</text></svg>

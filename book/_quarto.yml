@@ -28,6 +28,7 @@ book:
     - 10-prefix-reuse.qmd
     - 11-prefill-decode-split.qmd
     - 12-multi-gpu-serving.qmd
+    - 13-cache-does-not-fit.qmd
     - 14-smaller-weights.qmd
     - 15-forgetting-tokens.qmd
     - 16-choosing-the-next-token.qmd
